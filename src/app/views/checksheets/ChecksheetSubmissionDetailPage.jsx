@@ -834,6 +834,8 @@ export default function ChecksheetSubmissionDetailPage() {
   const [inspectionShift, setInspectionShift] = useState("1");
   const [inspectionNote, setInspectionNote] = useState("");
   const [entryValues, setEntryValues] = useState({});
+  const [isNoProduction, setIsNoProduction] = useState(false);
+  const [confirmNoProduction, setConfirmNoProduction] = useState(false);
   const availableRepairForms = useMemo(
     () => (submission?.availableRepairForms?.length ? submission.availableRepairForms : [{ formKey: "repair-form-1", title: "Repair Entry", sortOrder: 1 }]),
     [submission?.availableRepairForms]
@@ -1092,6 +1094,7 @@ export default function ChecksheetSubmissionDetailPage() {
   useEffect(() => {
     setInspectionShift(selectedInspectionRecord?.shift ?? submission?.shift ?? "1");
     setInspectionNote(selectedInspectionRecord?.note ?? "");
+    setIsNoProduction(selectedInspectionRecord?.isNoProduction ?? false);
     setSelectedInspectionMachineCodes(
       selectedInspectionRecord?.machineCodes?.length
         ? selectedInspectionRecord.machineCodes
@@ -1108,6 +1111,7 @@ export default function ChecksheetSubmissionDetailPage() {
     selectedInspectionRecord?.inspectionDate,
     selectedInspectionRecord?.shift,
     selectedInspectionRecord?.note,
+    selectedInspectionRecord?.isNoProduction,
     selectedInspectionRecord?.machineCodes,
     selectedInspectionRecord?.updatedAt,
     inspectionDate,
@@ -1222,7 +1226,12 @@ export default function ChecksheetSubmissionDetailPage() {
     );
   };
 
-  const handleSaveInspectionRecord = () => {
+  const handleSaveInspectionRecord = (confirmed = false) => {
+    if (isNoProduction && confirmed !== true && (selectedInspectionRecord?.values ?? []).some((value) => value.resultValue?.trim() || value.remark?.trim())) {
+      setConfirmNoProduction(true);
+      return;
+    }
+    setConfirmNoProduction(false);
     const resolvedInspectionDate = inspectionEntryMode === "board"
       ? selectedInspectionRecord?.inspectionDate || submission?.inspectionDate || null
       : inspectionEntryMode === "weekly"
@@ -1237,7 +1246,8 @@ export default function ChecksheetSubmissionDetailPage() {
       machineCodes: inspectionEntryMode === "board" ? selectedInspectionMachineCodes : [],
       shift: inspectionShift || null,
       note: buildInspectionNote(inspectionNote),
-      values: templateItems
+      isNoProduction,
+      values: isNoProduction ? [] : templateItems
         .map((item) => ({
           templateItemId: item.id,
           resultValue: getEntryValue(item.id, "resultValue"),
@@ -1726,6 +1736,14 @@ export default function ChecksheetSubmissionDetailPage() {
               </Stack>
             </Stack>
 
+            <FormControlLabel
+              control={<Checkbox checked={isNoProduction} onChange={(event) => setIsNoProduction(event.target.checked)} disabled={!isDraft || isInspectionMutationPending} />}
+              label="No production"
+            />
+            {isNoProduction && <Alert severity="info" sx={{ mb: 2 }}>No production for this inspection slot. Item results are not required. Approval is still required.</Alert>}
+            {!!selectedInspectionRecord?.isNoProduction !== isNoProduction && selectedInspectionRecord && (
+              <Alert severity="warning" sx={{ mb: 2 }}>Saving this production status change will reset this entry's approvals.</Alert>
+            )}
             <TextField
               label="Note"
               value={inspectionNote}
@@ -1736,7 +1754,7 @@ export default function ChecksheetSubmissionDetailPage() {
               sx={{ mb: 2 }}
             />
 
-            <Box sx={{ overflowX: "auto", mx: -1.5, px: 1.5 }}>
+            <Box sx={{ display: isNoProduction ? "none" : "block", overflowX: "auto", mx: -1.5, px: 1.5 }}>
               <TableContainer component={Paper} variant="outlined" sx={{ width: "100%", overflowX: "auto" }}>
                 <Table
                   size="small"
@@ -1926,7 +1944,7 @@ export default function ChecksheetSubmissionDetailPage() {
               )}
               <Button
                 variant="contained"
-                disabled={!isDraft || !hasRequiredInspectionEntry || !hasAnyInspectionValue || isInspectionMutationPending}
+                disabled={!isDraft || !hasRequiredInspectionEntry || (!isNoProduction && !hasAnyInspectionValue) || isInspectionMutationPending}
                 onClick={handleSaveInspectionRecord}
               >
                 {isInspectionMutationPending ? "Saving..." : selectedInspectionRecord ? "Save Changes" : "Save Inspection Record"}
@@ -2263,6 +2281,15 @@ export default function ChecksheetSubmissionDetailPage() {
             </Button>
           </DialogActions>
         </Dialog>
+
+        <ConfirmationDialog
+          open={confirmNoProduction}
+          title="Replace inspection results?"
+          text="Saving No production will remove the saved item results for this slot. Changing production status also resets its approvals."
+          confirmText="Save no production"
+          onConfirmDialogClose={() => setConfirmNoProduction(false)}
+          onYesClick={() => handleSaveInspectionRecord(true)}
+        />
 
         <ConfirmationDialog
           open={monthEndSubmitOpen}

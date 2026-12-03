@@ -6,6 +6,8 @@ import {
   Box,
   Button,
   Chip,
+  Checkbox,
+  FormControlLabel,
   Dialog,
   DialogActions,
   DialogContent,
@@ -53,6 +55,7 @@ import {
   useUpdateInspectionRecord
 } from "app/hooks/useChecksheets";
 
+const NO_PRODUCTION_PATTERN = "repeating-linear-gradient(135deg, transparent, transparent 5px, #9ca3af 5px, #9ca3af 6px)";
 const FIXED_OPTIONS = ["OK", "NG", "FIX", "-"];
 const JIG_NO_CHECK_VALUE_TYPE = "jig_no_check";
 const MONTH_DAY_COLUMN_WIDTH = 64;
@@ -949,6 +952,8 @@ export default function ChecksheetSubmissionMonthlyPage() {
   const [inspectionShift, setInspectionShift] = useState("1");
   const [inspectionNote, setInspectionNote] = useState("");
   const [entryValues, setEntryValues] = useState({});
+  const [isNoProduction, setIsNoProduction] = useState(false);
+  const [confirmNoProduction, setConfirmNoProduction] = useState(false);
   const [repairFormsState, setRepairFormsState] = useState({});
   const [activeRepairDialogKey, setActiveRepairDialogKey] = useState("");
   const [activeJigNoCheckItemId, setActiveJigNoCheckItemId] = useState(null);
@@ -1151,6 +1156,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
   useEffect(() => {
     if (!monthlyItems.length) {
       setEntryValues({});
+      setIsNoProduction(false);
       setInspectionShift(referenceView?.shift ?? "1");
       setInspectionNote("");
       return;
@@ -1159,7 +1165,8 @@ export default function ChecksheetSubmissionMonthlyPage() {
     setEntryValues(createEntryValuesForColumn(monthlyItems, selectedEntry?.key, inspectionEntryMode));
     setInspectionShift(selectedDaySummary?.shift ?? referenceView?.shift ?? "1");
     setInspectionNote(selectedDaySummary?.note ?? "");
-  }, [inspectionEntryMode, monthlyItems, referenceView?.shift, selectedDaySummary?.note, selectedDaySummary?.shift, selectedEntry?.key]);
+    setIsNoProduction(selectedDaySummary?.isNoProduction ?? false);
+  }, [inspectionEntryMode, monthlyItems, referenceView?.shift, selectedDaySummary?.note, selectedDaySummary?.shift, selectedDaySummary?.isNoProduction, selectedEntry?.key]);
 
   const selectedDateString = getDateStringForEntry(selectedEntry, selectedDaySummary, monthValue, referenceView?.inspectionDate);
   const selectedBoardCode = selectedEntry?.boardCode ?? getBoardCodeFromEntry(selectedDaySummary);
@@ -1282,14 +1289,24 @@ export default function ChecksheetSubmissionMonthlyPage() {
     assignedMonthlyQueries.forEach((query) => query.refetch());
   };
 
-  const handleSaveInspectionRecord = () => {
+  const handleSaveInspectionRecord = (confirmed = false) => {
+    const hasSavedValues = monthlyItems.some((item) => {
+      const cell = getCellForColumn(item, selectedEntry?.key, inspectionEntryMode);
+      return cell?.resultValue?.trim() || cell?.remark?.trim();
+    });
+    if (isNoProduction && confirmed !== true && hasSavedValues) {
+      setConfirmNoProduction(true);
+      return;
+    }
+    setConfirmNoProduction(false);
     const payload = {
       recordType: checksheetMode,
       templateId: monthlyView?.templateId,
       inspectionDate: selectedDateString,
       shift: inspectionShift || null,
       note: inspectionNote.trim() || null,
-      values: monthlyItems
+      isNoProduction,
+      values: isNoProduction ? [] : monthlyItems
         .map((item) => entryValues[item.templateItemId] ?? { templateItemId: item.templateItemId, resultValue: "", remark: "" })
         .filter((value) => value.resultValue?.trim() || value.remark?.trim())
     };
@@ -1474,6 +1491,10 @@ export default function ChecksheetSubmissionMonthlyPage() {
             {modeView?.templateName && <Chip label={modeView.templateName} variant="outlined" />}
           </Stack>
         </Stack>
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 1 }}>
+          <Box aria-hidden="true" sx={{ width: 28, height: 18, bgcolor: "#f3f4f6", backgroundImage: NO_PRODUCTION_PATTERN, border: "1px solid #9ca3af" }} />
+          <Typography variant="caption">No production</Typography>
+        </Stack>
         <TableContainer
           component={Paper}
           variant="outlined"
@@ -1537,7 +1558,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                         color: holiday ? "#b91c1c" : "inherit",
                         fontWeight: holiday || isSelected ? 700 : 500
                       }}
-                      title={holiday?.holidayName}
+                      title={[daySummary?.isNoProduction ? "No production" : null, holiday?.holidayName].filter(Boolean).join(" - ") || undefined}
                     >
                       {entry.label}
                     </TableCell>
@@ -1590,6 +1611,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                   {modeEntryColumns.map((entry) => {
                     const cell = getCellForColumn(item, entry.key, modeInspectionEntryMode);
                     const palette = getResultColor(cell?.resultValue);
+                    const noProduction = cell?.isNoProduction ?? false;
                     const isSelected = selectedMode === mode && selectedTemplateId === modeTemplateId && entry.key === modeSelectedEntry;
                     const effectiveValueType = modeInspectionEntryMode === "free_text" ? entry.valueType ?? "free_text" : item.valueType ?? "fixed";
                     const jigNoCheckLines = effectiveValueType === JIG_NO_CHECK_VALUE_TYPE
@@ -1598,15 +1620,16 @@ export default function ChecksheetSubmissionMonthlyPage() {
                     return (
                       <TableCell
                         key={`${mode}-${item.templateItemId}-${entry.key}`}
+                        aria-label={noProduction ? "No production" : undefined}
                         align="center"
                         onClick={() => {
                           setSelectedMode(mode);
                           setSelectedTemplateId(modeTemplateId);
                           setSelectedEntryKey(entry.key);
                         }}
-                        sx={getMonthDayCellSx(isSelected ? "#dbeafe" : palette.bg, true)}
+                        sx={{ ...getMonthDayCellSx(isSelected ? "#dbeafe" : noProduction ? "#f3f4f6" : palette.bg, true), ...(noProduction ? { backgroundImage: NO_PRODUCTION_PATTERN } : {}) }}
                       >
-                        <Tooltip title={cell?.remark || cell?.note || jigNoCheckLines.join("\n") || cell?.resultValue || "No entry"}>
+                        <Tooltip title={noProduction ? "No production" : cell?.remark || cell?.note || jigNoCheckLines.join("\n") || cell?.resultValue || "No entry"}>
                           <Typography
                             variant="caption"
                             fontWeight={700}
@@ -1618,7 +1641,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                               textOverflow: "ellipsis"
                             }}
                           >
-                            {jigNoCheckLines.length ? jigNoCheckLines.map((line, lineIndex) => (
+                            {noProduction ? "\u00a0" : jigNoCheckLines.length ? jigNoCheckLines.map((line, lineIndex) => (
                               <Box key={`${mode}-${item.templateItemId}-${entry.key}-${lineIndex}`} component="span" sx={{ display: "block" }}>
                                 {line}
                               </Box>
@@ -2089,6 +2112,14 @@ export default function ChecksheetSubmissionMonthlyPage() {
                   ))}
                 </TextField>
 
+                <FormControlLabel
+                  control={<Checkbox checked={isNoProduction} onChange={(event) => setIsNoProduction(event.target.checked)} disabled={!isDraft || isInspectionMutationPending} />}
+                  label="No production"
+                />
+                {isNoProduction && <Alert severity="info" sx={{ mb: 2 }}>No production for this inspection slot. Item results are not required. Approval is still required.</Alert>}
+                {!!selectedDaySummary?.isNoProduction !== isNoProduction && existingRecordId && (
+                  <Alert severity="warning" sx={{ mb: 2 }}>Saving this production status change will reset this entry's approvals.</Alert>
+                )}
                 <TextField
                   label="Note"
                   value={inspectionNote}
@@ -2099,7 +2130,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                   sx={{ mb: 2 }}
                   disabled={!isDraft || isInspectionMutationPending}
                 />
-                <Box sx={{ overflowX: "auto", mx: -1.5, px: 1.5 }}>
+                <Box sx={{ display: isNoProduction ? "none" : "block", overflowX: "auto", mx: -1.5, px: 1.5 }}>
                   <TableContainer component={Paper} variant="outlined" sx={{ width: "100%", overflowX: "auto" }}>
                     <Table
                       size="small"
@@ -2285,7 +2316,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                   )}
                   <Button
                     variant="contained"
-                    disabled={!isDraft || !hasAnyInspectionValue || isInspectionMutationPending}
+                    disabled={!isDraft || (!isNoProduction && !hasAnyInspectionValue) || isInspectionMutationPending}
                     onClick={handleSaveInspectionRecord}
                   >
                     {isInspectionMutationPending ? "Saving..." : existingRecordId ? "Save Entry Changes" : "Save Entry Record"}
@@ -2469,6 +2500,15 @@ export default function ChecksheetSubmissionMonthlyPage() {
             </Stack>
           </Paper>
         </Stack>
+
+        <ConfirmationDialog
+          open={confirmNoProduction}
+          title="Replace inspection results?"
+          text="Saving No production will remove the saved item results for this slot. Changing production status also resets its approvals."
+          confirmText="Save no production"
+          onConfirmDialogClose={() => setConfirmNoProduction(false)}
+          onYesClick={() => handleSaveInspectionRecord(true)}
+        />
 
         <ConfirmationDialog
           open={!!deleteTarget}
