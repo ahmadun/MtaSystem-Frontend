@@ -428,6 +428,20 @@ function ChecksheetLineDialog({ open, mode, initialData, checksheetMasters, line
     regularTemplateIds: initialData?.modeTemplates?.filter((item) => item.checksheetMode === "regular" && item.templateId).map((item) => item.templateId) ?? [],
     isActive: initialData?.isActive ?? true
   });
+  const [saveError, setSaveError] = useState("");
+
+  useEffect(() => {
+    if (open) setSaveError("");
+  }, [open]);
+
+  const handleSave = async () => {
+    setSaveError("");
+    try {
+      await onSubmit({ ...form, machineCodeSuffix: resolvedMachineCodeSuffix, repairForms: normalizedRepairForms });
+    } catch (error) {
+      setSaveError(error.message || "Could not save the checksheet line.");
+    }
+  };
 
   useEffect(() => {
     const resolvedMaster = checksheetMasters.find((item) => item.id === initialData?.checksheetMasterId);
@@ -505,6 +519,7 @@ function ChecksheetLineDialog({ open, mode, initialData, checksheetMasters, line
       <DialogTitle>{mode === "edit" ? "Edit Checksheet Line" : "Create Checksheet Line"}</DialogTitle>
       <DialogContent dividers>
         <Stack spacing={2}>
+          {saveError && <Alert severity="error">{saveError}</Alert>}
           <TextField select label="Checksheet Master" value={form.checksheetMasterId} onChange={(event) => setForm((current) => ({ ...current, checksheetMasterId: Number(event.target.value) }))}>
             {checksheetMasters.map((item) => <MenuItem key={item.id} value={item.id}>{item.processCode} - {item.processName} - {item.checksheetName}</MenuItem>)}
           </TextField>
@@ -700,7 +715,7 @@ function ChecksheetLineDialog({ open, mode, initialData, checksheetMasters, line
         <Button onClick={onClose} disabled={isPending}>Cancel</Button>
         <Button
           variant="contained"
-          onClick={() => onSubmit({ ...form, machineCodeSuffix: resolvedMachineCodeSuffix, repairForms: normalizedRepairForms })}
+          onClick={handleSave}
           disabled={isPending || !resolvedMachineCodeSuffix.trim() || !form.checksheetMasterId || !form.lineCode || !form.multiProductNo.trim() || form.groupCodes.length === 0 || normalizedRepairForms.length === 0 || form.modes.length === 0 || !isModeTemplateValid}
         >
           {isPending ? "Saving..." : "Save"}

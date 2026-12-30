@@ -1,3 +1,4 @@
+import { parseInspectionEntryOptions } from "./inspection-entry-options";
 import { useEffect, useMemo, useState } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -447,32 +448,6 @@ function getRawEntryCode(entry) {
   ).trim();
 }
 
-function parseInspectionEntryOptions(optionsJson) {
-  if (!optionsJson) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(optionsJson);
-    return Array.isArray(parsed)
-      ? parsed
-        .map((option) => {
-          if (typeof option === "string") {
-            return { label: option.trim(), valueType: "free_text" };
-          }
-
-          return {
-            label: String(option?.label ?? "").trim(),
-            valueType: ["fixed", "free_text", "number", "jig_no_check"].includes(option?.valueType) ? option.valueType : "free_text"
-          };
-        })
-        .filter((option) => option.label)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 function getEntryColumnKey(entry, inspectionEntryMode = "date") {
   if (inspectionEntryMode === "board" || inspectionEntryMode === "free_text") {
     const boardCode = getBoardCodeFromEntry(entry);
@@ -552,6 +527,7 @@ function getEntryColumnData(entry, inspectionEntryMode, inspectionEntryOptionMap
     label,
     boardCode: inspectionEntryMode === "board" ? getBoardCodeFromEntry(entry) : inspectionEntryMode === "free_text" ? getRawEntryCode(entry) : "",
     valueType: inspectionEntryMode === "free_text" ? option?.valueType ?? "free_text" : null,
+    isCalculated: inspectionEntryMode === "free_text" && !!option?.calculation,
     inspectionDate: entry?.inspectionDate ?? null
   };
 }
@@ -1015,6 +991,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
   }, [referenceView?.inspectionDate, requestedMonthValue]);
 
   const monthlyItems = useMemo(() => monthlyView?.items ?? [], [monthlyView?.items]);
+  const hasInspectionRows = monthlyItems.length > 0;
   const checksheetMode = normalizeChecksheetMode(monthlyView?.checksheetMode, "daily");
   const machineEntryDetails = getMachineEntryDetails(monthlyView);
   const inspectionEntryMode = useMemo(
@@ -1124,7 +1101,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
     [displayColumns]
   );
   const entryColumns = useMemo(
-    () => buildEntryColumns(monthlyView, inspectionEntryMode, false),
+    () => buildEntryColumns(monthlyView, inspectionEntryMode, false).filter((entry) => !entry.isCalculated),
     [inspectionEntryMode, monthlyView]
   );
   const daySummaryMap = useMemo(
@@ -1136,6 +1113,9 @@ export default function ChecksheetSubmissionMonthlyPage() {
     [entryColumns, selectedEntryKey]
   );
   const selectedDaySummary = selectedEntry ? daySummaryMap.get(selectedEntry.key) ?? null : null;
+  const selectedApprovals = checksheetMode === "regular" && inspectionEntryMode === "free_text"
+    ? monthlyView?.regularOptionsApproval?.approvals
+    : selectedDaySummary?.approvals;
   const existingRecordId = useMemo(
     () => selectedDaySummary?.recordId ?? (selectedEntry ? getRecordIdForColumn(monthlyItems, selectedEntry.key, inspectionEntryMode) : null),
     [inspectionEntryMode, monthlyItems, selectedDaySummary?.recordId, selectedEntry]
@@ -1201,25 +1181,14 @@ export default function ChecksheetSubmissionMonthlyPage() {
   }, [availableRepairForms]);
 
   const summaryStats = useMemo(() => {
-    const filledEntries = new Set();
-
-    monthlyItems.forEach((item) => {
-      item.days.forEach((cell) => {
-        const normalizedKey = getEntryColumnKey(cell, inspectionEntryMode);
-        if (cell.recordId && normalizedKey) {
-          filledEntries.add(normalizedKey);
-        }
-      });
-    });
-
+    const filledDays = entryColumns.filter((entry) => daySummaryMap.get(entry.key)?.recordId).length;
     const totalDays = entryColumns.length;
-
     return {
       totalDays,
-      filledDays: filledEntries.size,
-      blankDays: Math.max(totalDays - filledEntries.size, 0)
+      filledDays,
+      blankDays: totalDays - filledDays
     };
-  }, [entryColumns.length, inspectionEntryMode, monthlyItems]);
+  }, [daySummaryMap, entryColumns]);
 
   if (isMonthlyLoading) {
     return <Box sx={{ p: 3 }}><Typography color="text.secondary">Loading monthly detail...</Typography></Box>;
@@ -1290,6 +1259,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
   };
 
   const handleSaveInspectionRecord = (confirmed = false) => {
+    if (!selectedEntry || (!hasInspectionRows && !isNoProduction)) return;
     const hasSavedValues = monthlyItems.some((item) => {
       const cell = getCellForColumn(item, selectedEntry?.key, inspectionEntryMode);
       return cell?.resultValue?.trim() || cell?.remark?.trim();
@@ -1445,6 +1415,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
     const modeTemplateId = String(modeView?.templateId ?? "");
     const isModeRegular = mode === "regular";
     const modeInspectionEntryMode = normalizeInspectionEntryMode(modeView?.inspectionEntryMode ?? referenceView?.inspectionEntryMode);
+    const sharesOptionApproval = isModeRegular && modeInspectionEntryMode === "free_text";
     const modeItems = modeView?.items ?? [];
     const modeApprovalSteps = [
       ...(isModeRegular ? modeView?.regularApprovalSteps ?? [] : modeView?.dailyApprovalSteps ?? [])
@@ -1466,27 +1437,27 @@ export default function ChecksheetSubmissionMonthlyPage() {
     })();
     const modeRowSpanMap = buildRowSpanMap(modeItems, modeDisplayColumns, (item, column) => item?.itemData?.[column.key]);
     const modeEntryColumns = buildEntryColumns(modeView, modeInspectionEntryMode, isModeRegular);
+    const modeManualEntries = modeEntryColumns.filter((entry) => !entry.isCalculated);
+    const selectModeEntry = (entry) => {
+      setSelectedMode(mode);
+      setSelectedTemplateId(modeTemplateId);
+      setSelectedEntryKey(entry.key);
+    };
     const modeDisplayColumnWidthTotal = modeDisplayColumns.reduce((total, column) => total + getTemplateColumnWidth(column), 0);
     const modeHeaderGroups = buildHeaderGroups(modeDisplayColumns);
     const modeDaySummaryMap = new Map((modeView?.daySummaries ?? []).map((daySummary) => [getEntryColumnKey(daySummary, modeInspectionEntryMode), daySummary]));
-    const modeSelectedEntry = selectedMode === mode && selectedTemplateId === modeTemplateId && modeEntryColumns.some((entry) => entry.key === selectedEntryKey)
+    const modeSelectedEntry = selectedMode === mode && selectedTemplateId === modeTemplateId && modeManualEntries.some((entry) => entry.key === selectedEntryKey)
       ? selectedEntryKey
-      : modeEntryColumns[0]?.key ?? "";
-    const modeFilledDays = new Set();
-    modeItems.forEach((item) => {
-      item.days.forEach((cell) => {
-        const normalizedKey = getEntryColumnKey(cell, modeInspectionEntryMode);
-        if (cell.recordId && normalizedKey) modeFilledDays.add(normalizedKey);
-      });
-    });
-    const modeTotalDays = modeEntryColumns.length;
+      : modeManualEntries[0]?.key ?? "";
+    const modeFilledDays = modeManualEntries.filter((entry) => modeDaySummaryMap.get(entry.key)?.recordId).length;
+    const modeTotalDays = modeManualEntries.length;
 
     return (
       <Paper key={`sheet-${mode}`} variant="outlined" sx={{ p: 3 }}>
         <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={1} sx={{ mb: 2 }}>
           <Typography variant="h6">{mode === "daily" ? "Daily Monthly Sheet" : "Regular Monthly Sheet"}</Typography>
           <Stack direction="row" spacing={1}>
-            <Chip label={`${modeFilledDays.size}/${modeTotalDays} filled`} variant="outlined" />
+            <Chip label={`${modeFilledDays}/${modeTotalDays} filled`} variant="outlined" />
             <Chip label={`Mode: ${String(mode).toUpperCase()}`} variant="outlined" />
             {modeView?.templateName && <Chip label={modeView.templateName} variant="outlined" />}
           </Stack>
@@ -1548,19 +1519,18 @@ export default function ChecksheetSubmissionMonthlyPage() {
                     <TableCell
                       key={`${mode}-entry-${entry.key}`}
                       align="center"
-                      onClick={() => {
-                        setSelectedMode(mode);
-                        setSelectedTemplateId(modeTemplateId);
-                        setSelectedEntryKey(entry.key);
-                      }}
+                      onClick={entry.isCalculated ? undefined : () => selectModeEntry(entry)}
                       sx={{
-                        ...getMonthDayCellSx(isSelected ? "#dbeafe" : holiday ? "#fee2e2" : "#f8fafc", true),
+                        ...getMonthDayCellSx(isSelected ? "#dbeafe" : holiday ? "#fee2e2" : "#f8fafc", !entry.isCalculated),
                         color: holiday ? "#b91c1c" : "inherit",
                         fontWeight: holiday || isSelected ? 700 : 500
                       }}
-                      title={[daySummary?.isNoProduction ? "No production" : null, holiday?.holidayName].filter(Boolean).join(" - ") || undefined}
+                      title={[entry.isCalculated ? "Calculated result" : null, daySummary?.isNoProduction ? "No production" : null, holiday?.holidayName].filter(Boolean).join(" - ") || undefined}
                     >
                       {entry.label}
+                      {!modeItems.length && daySummary?.isNoProduction && (
+                        <Typography variant="caption" display="block">No production</Typography>
+                      )}
                     </TableCell>
                   );
                 })}
@@ -1622,12 +1592,8 @@ export default function ChecksheetSubmissionMonthlyPage() {
                         key={`${mode}-${item.templateItemId}-${entry.key}`}
                         aria-label={noProduction ? "No production" : undefined}
                         align="center"
-                        onClick={() => {
-                          setSelectedMode(mode);
-                          setSelectedTemplateId(modeTemplateId);
-                          setSelectedEntryKey(entry.key);
-                        }}
-                        sx={{ ...getMonthDayCellSx(isSelected ? "#dbeafe" : noProduction ? "#f3f4f6" : palette.bg, true), ...(noProduction ? { backgroundImage: NO_PRODUCTION_PATTERN } : {}) }}
+                        onClick={entry.isCalculated ? undefined : () => selectModeEntry(entry)}
+                        sx={{ ...getMonthDayCellSx(isSelected ? "#dbeafe" : noProduction ? "#f3f4f6" : palette.bg, !entry.isCalculated), ...(noProduction ? { backgroundImage: NO_PRODUCTION_PATTERN } : {}) }}
                       >
                         <Tooltip title={noProduction ? "No production" : cell?.remark || cell?.note || jigNoCheckLines.join("\n") || cell?.resultValue || "No entry"}>
                           <Typography
@@ -1667,11 +1633,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                         <TableCell
                           key={`${mode}-machine-record-${entry.key}`}
                           align="center"
-                          onClick={() => {
-                            setSelectedMode(mode);
-                            setSelectedTemplateId(modeTemplateId);
-                            setSelectedEntryKey(entry.key);
-                          }}
+                          onClick={entry.isCalculated ? undefined : () => selectModeEntry(entry)}
                           sx={getMonthDayCellSx(isSelected ? "#dbeafe" : "#fff")}
                         >
                           {daySummary?.recordId ? getMachineCodesForColumn(entry, daySummary) : "-"}
@@ -1695,11 +1657,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                       <TableCell
                         key={`${mode}-inspection-date-${entry.key}`}
                         align="center"
-                        onClick={() => {
-                          setSelectedMode(mode);
-                          setSelectedTemplateId(modeTemplateId);
-                          setSelectedEntryKey(entry.key);
-                        }}
+                        onClick={entry.isCalculated ? undefined : () => selectModeEntry(entry)}
                         sx={getMonthDayCellSx(isSelected ? "#dbeafe" : "#fff")}
                       >
                         {daySummary?.recordId || inspectionDate ? inspectionDate || "-" : "-"}
@@ -1717,11 +1675,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                     <TableCell
                       key={`${mode}-shift-${entry.key}`}
                       align="center"
-                      onClick={() => {
-                        setSelectedMode(mode);
-                        setSelectedTemplateId(modeTemplateId);
-                        setSelectedEntryKey(entry.key);
-                      }}
+                      onClick={entry.isCalculated ? undefined : () => selectModeEntry(entry)}
                       sx={getMonthDayCellSx(isSelected ? "#dbeafe" : "#fff")}
                     >
                       {daySummary?.recordId ? daySummary.shift || "-" : "-"}
@@ -1732,20 +1686,17 @@ export default function ChecksheetSubmissionMonthlyPage() {
               {modeApprovalSteps.map((step) => (
                 <TableRow key={`${mode}-approval-row-${step.id}`}>
                   <TableCell colSpan={modeDisplayColumns.length} sx={{ fontWeight: 700, bgcolor: "#f8fafc", pl: 3 }}>{step.stepName}</TableCell>
-                  {modeEntryColumns.map((entry) => {
-                    const daySummary = modeDaySummaryMap.get(entry.key);
+                  {(sharesOptionApproval ? [null] : modeEntryColumns).map((entry) => {
+                    const daySummary = sharesOptionApproval ? modeView.regularOptionsApproval : modeDaySummaryMap.get(entry.key);
                     const approval = daySummary?.approvals?.find((entry) => entry.stepId === step.id);
                     const canApprove = canApproveStepForDay(daySummary, step, modeApprovalSteps);
-                    const isSelected = selectedMode === mode && selectedTemplateId === modeTemplateId && entry.key === modeSelectedEntry;
+                    const isSelected = selectedMode === mode && selectedTemplateId === modeTemplateId && entry?.key === modeSelectedEntry;
                     return (
                       <TableCell
-                        key={`${mode}-approval-${step.id}-${entry.key}`}
+                        key={`${mode}-approval-${step.id}-${entry?.key ?? "shared"}`}
+                        colSpan={sharesOptionApproval ? Math.max(1, modeEntryColumns.length) : 1}
                         align="center"
-                        onClick={() => {
-                          setSelectedMode(mode);
-                          setSelectedTemplateId(modeTemplateId);
-                          setSelectedEntryKey(entry.key);
-                        }}
+                        onClick={!entry || entry.isCalculated ? undefined : () => selectModeEntry(entry)}
                         sx={getMonthDayCellSx(isSelected ? "#dbeafe" : "#fff")}
                       >
                         {approval ? (
@@ -2068,7 +2019,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
 
                 <Stack direction="row" spacing={1} flexWrap="wrap" sx={{ mb: 2 }}>
                   {(selectedMode === "regular" ? regularApprovalSteps : dailyApprovalSteps).map((step) => {
-                    const approval = selectedDaySummary?.approvals?.find((entry) => entry.stepId === step.id);
+                    const approval = selectedApprovals?.find((entry) => entry.stepId === step.id);
                     return (
                       <Chip
                         key={`${selectedMode}-selected-step-${step.id}`}
@@ -2130,7 +2081,9 @@ export default function ChecksheetSubmissionMonthlyPage() {
                   sx={{ mb: 2 }}
                   disabled={!isDraft || isInspectionMutationPending}
                 />
-                <Box sx={{ display: isNoProduction ? "none" : "block", overflowX: "auto", mx: -1.5, px: 1.5 }}>
+                {!hasInspectionRows && <Alert severity="info">Add template rows from Submission Detail before entering inspection results.</Alert>}
+                {hasInspectionRows && !isNoProduction && (
+                <Box sx={{ overflowX: "auto", mx: -1.5, px: 1.5 }}>
                   <TableContainer component={Paper} variant="outlined" sx={{ width: "100%", overflowX: "auto" }}>
                     <Table
                       size="small"
@@ -2302,6 +2255,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                     </Table>
                   </TableContainer>
                 </Box>
+                )}
 
                 <Stack direction={{ xs: "column", md: "row" }} justifyContent="flex-end" spacing={2} sx={{ mt: 2 }}>
                   {isDraft && existingRecordId && (
@@ -2316,7 +2270,7 @@ export default function ChecksheetSubmissionMonthlyPage() {
                   )}
                   <Button
                     variant="contained"
-                    disabled={!isDraft || (!isNoProduction && !hasAnyInspectionValue) || isInspectionMutationPending}
+                    disabled={!isDraft || !selectedEntry || (!isNoProduction && (!hasInspectionRows || !hasAnyInspectionValue)) || isInspectionMutationPending}
                     onClick={handleSaveInspectionRecord}
                   >
                     {isInspectionMutationPending ? "Saving..." : existingRecordId ? "Save Entry Changes" : "Save Entry Record"}

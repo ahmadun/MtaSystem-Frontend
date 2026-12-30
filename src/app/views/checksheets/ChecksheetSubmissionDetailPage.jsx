@@ -1,6 +1,10 @@
+import { calculateInspectionResult, inspectionOptionKey, parseInspectionEntryOptions } from "./inspection-entry-options";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
+  Accordion,
+  AccordionDetails,
+  AccordionSummary,
   Alert,
   Box,
   Button,
@@ -30,6 +34,7 @@ import {
 import CalendarMonthOutlinedIcon from "@mui/icons-material/CalendarMonthOutlined";
 import AddIcon from "@mui/icons-material/Add";
 import DeleteOutlineIcon from "@mui/icons-material/DeleteOutline";
+import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import SendOutlinedIcon from "@mui/icons-material/SendOutlined";
 import { AdapterDateFns } from "@mui/x-date-pickers/AdapterDateFnsV3";
 import { DatePicker, LocalizationProvider } from "@mui/x-date-pickers";
@@ -56,6 +61,7 @@ import {
   useCancelApprovalRequest,
   useCancelRepairRecordApproval,
   useDeleteChecksheetSubmission,
+  useSaveFreeTextInspectionRecords,
   useUpdateChecksheetSubmission,
   useUpdateInspectionRecord
 } from "app/hooks/useChecksheets";
@@ -292,7 +298,7 @@ function createEntryValuesFromRecord(items, record) {
     return initialValues;
   }
 
-  record.values.forEach((value) => {
+  (record.values ?? []).forEach((value) => {
     if (!initialValues[value.templateItemId]) {
       return;
     }
@@ -417,32 +423,6 @@ function normalizeInspectionEntryMode(value) {
   if (normalized === "weekly") return "weekly";
   if (normalized === "free_text") return "free_text";
   return "date";
-}
-
-function parseInspectionEntryOptions(optionsJson) {
-  if (!optionsJson) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(optionsJson);
-    return Array.isArray(parsed)
-      ? parsed
-        .map((option) => {
-          if (typeof option === "string") {
-            return { label: option.trim(), valueType: "free_text" };
-          }
-
-          return {
-            label: String(option?.label ?? "").trim(),
-            valueType: ["fixed", "free_text", "number", "jig_no_check"].includes(option?.valueType) ? option.valueType : "free_text"
-          };
-        })
-        .filter((option) => option.label)
-      : [];
-  } catch {
-    return [];
-  }
 }
 
 function getWeekOfMonth(dateValue) {
@@ -793,6 +773,65 @@ function buildRowSpanMap(items, columns) {
   return mergeState;
 }
 
+function InspectionResultInput({ valueType, value, disabled, label, onChange, onOpenJigCheck }) {
+  if (valueType === "fixed") {
+    return (
+      <ButtonGroup size="small" aria-label={label} disabled={disabled} sx={{ flexShrink: 0, whiteSpace: "nowrap" }}>
+        {FIXED_OPTIONS.map((option) => (
+          <Button
+            key={option}
+            variant={value === option ? "contained" : "outlined"}
+            aria-pressed={value === option}
+            onClick={() => onChange(option)}
+            sx={{ px: 1, fontSize: 12, fontWeight: 600, minWidth: 40, whiteSpace: "nowrap" }}
+          >
+            {option}
+          </Button>
+        ))}
+      </ButtonGroup>
+    );
+  }
+
+  if (valueType === JIG_NO_CHECK_VALUE_TYPE) {
+    const lines = formatJigNoCheckValue(value);
+    return (
+      <Button
+        variant={lines.length ? "contained" : "outlined"}
+        size="small"
+        fullWidth
+        disabled={disabled}
+        onClick={onOpenJigCheck}
+        aria-label={label}
+        sx={{ justifyContent: "flex-start", textAlign: "left", textTransform: "none", whiteSpace: "normal" }}
+      >
+        {lines.length ? (
+          <Stack spacing={0.25} sx={{ alignItems: "flex-start" }}>
+            {lines.map((line, index) => (
+              <Typography key={index} variant="caption" component="span">{line}</Typography>
+            ))}
+          </Stack>
+        ) : "Input Point"}
+      </Button>
+    );
+  }
+
+  const isNumber = valueType === "number";
+  return (
+    <TextField
+      value={value}
+      onChange={(event) => onChange(isNumber ? sanitizeNumberInput(event.target.value) : event.target.value)}
+      placeholder={isNumber ? "Enter number" : "Enter value"}
+      size="small"
+      fullWidth
+      disabled={disabled}
+      inputProps={{
+        "aria-label": label,
+        ...(isNumber ? { inputMode: "decimal", pattern: "[0-9]*[.]?[0-9]*" } : {})
+      }}
+    />
+  );
+}
+
 export default function ChecksheetSubmissionDetailPage() {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -807,13 +846,14 @@ export default function ChecksheetSubmissionDetailPage() {
     error: baseError
   } = useChecksheetSubmission(submissionId);
   const checksheetMode = normalizeChecksheetMode(selectedMode || baseSubmission?.checksheetMode || "");
-  const { data: submission, isLoading, isError, error } = useChecksheetSubmission(submissionId, {
+  const { data: submission, isLoading, isError, error, isPlaceholderData, refetch: refetchSubmission } = useChecksheetSubmission(submissionId, {
     params: checksheetMode ? { checksheetMode, ...(selectedTemplateId ? { templateId: selectedTemplateId } : {}) } : undefined,
     enabled: !!submissionId && !!checksheetMode,
     placeholderData: (previousData) => previousData ?? baseSubmission
   });
   const { data: approvalTemplates = [], isLoading: isLoadingApprovalTemplates, isError: isApprovalTemplatesError } = useAllActiveApprovalTemplates();
   const createInspectionMutation = useCreateInspectionRecord(submissionId);
+  const saveFreeTextMutation = useSaveFreeTextInspectionRecords(submissionId);
   const { data: checksheetMasters = [] } = useChecksheetMasters();
   const { data: currentMachine } = useChecksheetMachine(baseSubmission?.machineCode);
   const createSubmissionMutation = useCreateChecksheetSubmission();
@@ -835,6 +875,9 @@ export default function ChecksheetSubmissionDetailPage() {
   const [inspectionNote, setInspectionNote] = useState("");
   const [entryValues, setEntryValues] = useState({});
   const [isNoProduction, setIsNoProduction] = useState(false);
+  const [freeTextDrafts, setFreeTextDrafts] = useState(null);
+  const [isRefreshingFreeText, setIsRefreshingFreeText] = useState(false);
+  const [freeTextSaveError, setFreeTextSaveError] = useState(null);
   const [confirmNoProduction, setConfirmNoProduction] = useState(false);
   const availableRepairForms = useMemo(
     () => (submission?.availableRepairForms?.length ? submission.availableRepairForms : [{ formKey: "repair-form-1", title: "Repair Entry", sortOrder: 1 }]),
@@ -843,6 +886,7 @@ export default function ChecksheetSubmissionDetailPage() {
   const [repairFormsState, setRepairFormsState] = useState({});
   const [activeRepairDialogKey, setActiveRepairDialogKey] = useState("");
   const [activeJigNoCheckItemId, setActiveJigNoCheckItemId] = useState(null);
+  const [activeJigNoCheckOption, setActiveJigNoCheckOption] = useState(null);
   const [jigNoCheckRows, setJigNoCheckRows] = useState([createEmptyJigNoCheckRow()]);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [repairApprovalTarget, setRepairApprovalTarget] = useState(null);
@@ -852,28 +896,31 @@ export default function ChecksheetSubmissionDetailPage() {
   const [standNavigationTarget, setStandNavigationTarget] = useState(null);
   const [standNavigationPendingMachineCode, setStandNavigationPendingMachineCode] = useState("");
 
-  const inspectionRecords = submission?.inspectionRecords ?? [];
+  const resolvedTemplateId = selectedTemplateId || submission?.templateId;
+  const inspectionRecords = useMemo(() => submission?.inspectionRecords ?? [], [submission?.inspectionRecords]);
   const latestInspectionRecord = useMemo(
-    () => getLatestRecordForMode(inspectionRecords, checksheetMode, selectedTemplateId),
-    [inspectionRecords, checksheetMode, selectedTemplateId]
+    () => getLatestRecordForMode(inspectionRecords, checksheetMode, resolvedTemplateId),
+    [inspectionRecords, checksheetMode, resolvedTemplateId]
   );
   const inspectionEntryMode = useMemo(
     () => normalizeInspectionEntryMode(submission?.template?.inspectionEntryMode),
     [submission?.template?.inspectionEntryMode]
   );
+  const isFreeText = inspectionEntryMode === "free_text";
   const selectedInspectionRecord = useMemo(
     () => {
-      if (inspectionEntryMode === "board" || inspectionEntryMode === "free_text") {
-        return getRecordForModeAndBoardCode(inspectionRecords, checksheetMode, boardCode, selectedTemplateId);
+      if (inspectionEntryMode === "free_text") return null;
+      if (inspectionEntryMode === "board") {
+        return getRecordForModeAndBoardCode(inspectionRecords, checksheetMode, boardCode, resolvedTemplateId);
       }
 
       if (inspectionEntryMode === "weekly") {
-        return getRecordForModeAndWeek(inspectionRecords, checksheetMode, inspectionDate, selectedTemplateId);
+        return getRecordForModeAndWeek(inspectionRecords, checksheetMode, inspectionDate, resolvedTemplateId);
       }
 
-      return getRecordForModeAndDate(inspectionRecords, checksheetMode, inspectionDate, selectedTemplateId);
+      return getRecordForModeAndDate(inspectionRecords, checksheetMode, inspectionDate, resolvedTemplateId);
     },
-    [boardCode, checksheetMode, inspectionDate, inspectionEntryMode, inspectionRecords, selectedTemplateId]
+    [boardCode, checksheetMode, inspectionDate, inspectionEntryMode, inspectionRecords, resolvedTemplateId]
   );
   const updateInspectionMutation = useUpdateInspectionRecord(submissionId, selectedInspectionRecord?.id);
   const monthlyParams = useMemo(
@@ -884,11 +931,16 @@ export default function ChecksheetSubmissionDetailPage() {
         latestInspectionRecord?.inspectionDate ||
         submission?.inspectionDate
       );
-      return base ? { ...base, checksheetMode, ...(selectedTemplateId ? { templateId: selectedTemplateId } : {}) } : null;
+      return base ? { ...base, checksheetMode, ...(resolvedTemplateId ? { templateId: resolvedTemplateId } : {}) } : null;
     },
-    [checksheetMode, inspectionDate, latestInspectionRecord?.inspectionDate, selectedInspectionRecord?.inspectionDate, selectedTemplateId, submission?.inspectionDate]
+    [checksheetMode, inspectionDate, latestInspectionRecord?.inspectionDate, selectedInspectionRecord?.inspectionDate, resolvedTemplateId, submission?.inspectionDate]
   );
-  const { data: monthlyView, isPlaceholderData: isMonthlyViewPlaceholder } = useChecksheetSubmissionMonthlyView(submissionId, monthlyParams, {
+  const {
+    data: monthlyView,
+    isLoading: isMonthlyViewLoading,
+    isError: isMonthlyViewError,
+    isPlaceholderData: isMonthlyViewPlaceholder
+  } = useChecksheetSubmissionMonthlyView(submissionId, monthlyParams, {
     enabled: !!submissionId && !!monthlyParams?.year && !!monthlyParams?.month,
     placeholderData: (previousData) => previousData
   });
@@ -915,6 +967,8 @@ export default function ChecksheetSubmissionDetailPage() {
   const templateItems = useMemo(() => {
     return submission?.template?.items ?? [];
   }, [submission?.template?.items]);
+  const hasInspectionRows = templateItems.length > 0;
+  const referenceItem = submission?.template?.referenceItem;
   const rowSpanMap = useMemo(() => buildRowSpanMap(templateItems, templateColumns), [templateItems, templateColumns]);
   const templateColumnWidths = useMemo(
     () => templateColumns.map((column) => getTemplateColumnWidth(column)),
@@ -995,25 +1049,51 @@ export default function ChecksheetSubmissionDetailPage() {
     () => parseInspectionEntryOptions(submission?.template?.inspectionEntryOptionsJson),
     [submission?.template?.inspectionEntryOptionsJson]
   );
-  const selectedInspectionEntryOption = useMemo(
-    () => freeTextEntryOptions.find((option) => option.label === boardCode) ?? null,
-    [boardCode, freeTextEntryOptions]
-  );
+  const freeTextTemplateId = resolvedTemplateId;
+  const freeTextScope = `${submissionId}/${checksheetMode}/${freeTextTemplateId}`;
+  const freeTextColumns = useMemo(() => {
+    if (!isFreeText) return [];
+    const templateRecords = inspectionRecords.filter((record) => Number(record.templateId) === Number(freeTextTemplateId));
+    const legacyRecords = Number(baseSubmission?.templateId) === Number(freeTextTemplateId)
+      ? inspectionRecords.filter((record) => record.templateId == null)
+      : [];
+    return freeTextEntryOptions.map((option) => {
+      const record = option.calculation ? null :
+        getRecordForModeAndBoardCode(templateRecords, checksheetMode, option.label, freeTextTemplateId) ??
+          getRecordForModeAndBoardCode(legacyRecords, checksheetMode, option.label, freeTextTemplateId);
+      return { ...option, record, values: createEntryValuesFromRecord(templateItems, record) };
+    });
+  }, [isFreeText, freeTextEntryOptions, inspectionRecords, checksheetMode, freeTextTemplateId, baseSubmission?.templateId, templateItems]);
+  const currentFreeTextDraft = freeTextDrafts?.scope === freeTextScope ? freeTextDrafts : null;
+  const freeTextSettings = currentFreeTextDraft?.settings ?? {};
+  const manualFreeTextColumns = useMemo(() => freeTextColumns.filter(({ calculation }) => !calculation), [freeTextColumns]);
+  const freeTextSources = useMemo(() => new Map(manualFreeTextColumns.map((column) => [
+    inspectionOptionKey(column.label), column
+  ])), [manualFreeTextColumns]);
+  const freeTextRecords = manualFreeTextColumns.flatMap(({ record }) => record ? [record] : []);
+  const savedShifts = new Set(freeTextRecords.map((record) => record.shift ?? submission?.shift ?? "1"));
+  const savedNotes = new Set(freeTextRecords.map((record) => record.note ?? ""));
+  const noProductionCount = freeTextRecords.filter((record) => record.isNoProduction).length;
+  const allNoProduction = manualFreeTextColumns.length > 0 && noProductionCount === manualFreeTextColumns.length;
+  const sharedNoProduction = freeTextSettings.isNoProduction ?? allNoProduction;
+  const mixedProduction = freeTextSettings.isNoProduction === undefined && noProductionCount > 0 && !allNoProduction;
   const machineModes = useMemo(() => {
-    const modes = currentMachine?.modes?.length ? currentMachine.modes : [submission?.checksheetMode ?? "daily"];
-    return [...new Set(modes.map((mode) => normalizeChecksheetMode(mode)).filter(Boolean))];
-  }, [currentMachine?.modes, submission?.checksheetMode]);
+    const available = baseSubmission?.availableModeTemplates ?? [];
+    const modes = new Set(available.map((option) => normalizeChecksheetMode(option.checksheetMode)));
+    if (baseSubmission?.checksheetMode) modes.add(normalizeChecksheetMode(baseSubmission.checksheetMode));
+    return [...modes];
+  }, [baseSubmission?.availableModeTemplates, baseSubmission?.checksheetMode]);
   const modeTemplateOptions = useMemo(
-    () => (currentMachine?.modeTemplates ?? [])
-      .filter((item) => normalizeChecksheetMode(item.checksheetMode) === checksheetMode && item.templateId)
-      .sort((left, right) => String(left.templateName ?? "").localeCompare(String(right.templateName ?? ""))),
-    [checksheetMode, currentMachine?.modeTemplates]
+    () => (baseSubmission?.availableModeTemplates ?? [])
+      .filter((option) => normalizeChecksheetMode(option.checksheetMode) === checksheetMode),
+    [baseSubmission?.availableModeTemplates, checksheetMode]
   );
-  const isInspectionMutationPending = createInspectionMutation.isPending || updateInspectionMutation.isPending || approveDailyStepMutation.isPending;
-  const currentDaySummary = useMemo(
-    () => (selectedInspectionRecord?.id ? monthlyView?.daySummaries?.find((entry) => entry.recordId === selectedInspectionRecord.id) ?? null : null),
-    [monthlyView?.daySummaries, selectedInspectionRecord?.id]
-  );
+  const originalTemplateId = normalizeChecksheetMode(baseSubmission?.checksheetMode) === checksheetMode
+    ? baseSubmission?.templateId
+    : null;
+  const isInspectionMutationPending = createInspectionMutation.isPending || updateInspectionMutation.isPending ||
+    approveDailyStepMutation.isPending || saveFreeTextMutation.isPending || isRefreshingFreeText;
+  const isFreeTextDisabled = !isDraft || isError || isPlaceholderData || isInspectionMutationPending || deleteInspectionMutation.isPending;
   const approvalSteps = useMemo(
     () =>
       [...(
@@ -1061,9 +1141,9 @@ export default function ChecksheetSubmissionDetailPage() {
     setSelectedTemplateId((current) =>
       modeTemplateOptions.some((item) => String(item.templateId) === String(current))
         ? current
-        : String(modeTemplateOptions[0].templateId)
+        : String(originalTemplateId ?? modeTemplateOptions[0].templateId)
     );
-  }, [checksheetMode, modeTemplateOptions]);
+  }, [checksheetMode, modeTemplateOptions, originalTemplateId]);
 
   useEffect(() => {
     if (inspectionEntryMode === "board") {
@@ -1072,12 +1152,7 @@ export default function ChecksheetSubmissionDetailPage() {
     }
 
     if (inspectionEntryMode === "free_text") {
-      const latestEntry = getRecordBoardCode(latestInspectionRecord);
-      setBoardCode(
-        freeTextEntryOptions.find((option) => normalizeBoardCode(option.label) === latestEntry)?.label ??
-        freeTextEntryOptions[0]?.label ??
-        ""
-      );
+      setBoardCode("");
       setInspectionDate(submission?.inspectionDate ?? latestInspectionRecord?.inspectionDate ?? "");
       return;
     }
@@ -1089,7 +1164,7 @@ export default function ChecksheetSubmissionDetailPage() {
     }
 
     setInspectionDate(latestInspectionRecord?.inspectionDate ?? submission?.inspectionDate ?? "");
-  }, [checksheetMode, freeTextEntryOptions, inspectionEntryMode, latestInspectionRecord?.id, latestInspectionRecord?.inspectionDate, submission?.inspectionDate]);
+  }, [checksheetMode, inspectionEntryMode, latestInspectionRecord?.id, latestInspectionRecord?.inspectionDate, submission?.inspectionDate]);
 
   useEffect(() => {
     setInspectionShift(selectedInspectionRecord?.shift ?? submission?.shift ?? "1");
@@ -1130,11 +1205,6 @@ export default function ChecksheetSubmissionDetailPage() {
     () => Object.values(entryValues).some((value) => value.resultValue?.trim() || value.remark?.trim()),
     [entryValues]
   );
-  const hasRequiredInspectionEntry = inspectionEntryMode !== "free_text" || !!boardCode.trim();
-  const getEffectiveValueType = (item) =>
-    inspectionEntryMode === "free_text"
-      ? selectedInspectionEntryOption?.valueType ?? "free_text"
-      : item.valueType ?? "fixed";
   const activeRepairFormDefinition = useMemo(
     () => availableRepairForms.find((repairForm) => repairForm.formKey === activeRepairDialogKey) ?? null,
     [activeRepairDialogKey, availableRepairForms]
@@ -1154,7 +1224,7 @@ export default function ChecksheetSubmissionDetailPage() {
     return <Box sx={{ p: 3 }}><Typography color="text.secondary">Loading checksheet...</Typography></Box>;
   }
 
-  if (isBaseError || isError || !submission) {
+  if (isBaseError || (isError && !isFreeText) || !submission) {
     return <Box sx={{ p: 3 }}><Alert severity="error">{baseError?.message || error?.message || "Checksheet not found."}</Alert></Box>;
   }
 
@@ -1179,14 +1249,152 @@ export default function ChecksheetSubmissionDetailPage() {
     return recordValueMap.get(itemId)?.[field] ?? "";
   };
 
-  const handleOpenJigNoCheckDialog = (itemId) => {
-    const rows = parseJigNoCheckValue(getEntryValue(itemId, "resultValue"));
+  const getFreeTextValue = (column, itemId, field) =>
+    currentFreeTextDraft?.columns.get(column.label)?.values[itemId]?.[field] ?? column.values[itemId]?.[field] ?? "";
+
+  const handleFreeTextChange = (column, itemId, patch) => {
+    setFreeTextSaveError(null);
+    setFreeTextDrafts((previous) => {
+      const current = previous?.scope === freeTextScope ? previous : { settings: {}, columns: new Map() };
+      const columns = new Map(current.columns);
+      const draft = columns.get(column.label) ?? {
+        recordId: column.record?.id ?? null,
+        expectedUpdatedAt: column.record?.updatedAt ?? null,
+        values: {}
+      };
+      columns.set(column.label, {
+        ...draft,
+        values: { ...draft.values, [itemId]: { ...draft.values[itemId], ...patch } }
+      });
+      return { ...current, scope: freeTextScope, columns };
+    });
+  };
+
+  const handleFreeTextSettingChange = (field, value) => {
+    setFreeTextSaveError(null);
+    setFreeTextDrafts((previous) => {
+      const current = previous?.scope === freeTextScope ? previous : { settings: {}, columns: new Map() };
+      return { ...current, scope: freeTextScope, settings: { ...current.settings, [field]: value } };
+    });
+  };
+
+  const handleFreeTextRemarkChange = (itemId, remark) => {
+    setFreeTextSaveError(null);
+    setFreeTextDrafts((previous) => {
+      const current = previous?.scope === freeTextScope ? previous : { settings: {}, columns: new Map() };
+      const remarkVersions = current.remarkVersions ?? new Map(manualFreeTextColumns.map(({ label, record }) => [
+        label, { recordId: record?.id ?? null, expectedUpdatedAt: record?.updatedAt ?? null }
+      ]));
+      return {
+        ...current,
+        scope: freeTextScope,
+        remarks: { ...current.remarks, [itemId]: remark },
+        remarkVersions
+      };
+    });
+  };
+
+  const markAllNoProduction = freeTextSettings.isNoProduction === true;
+  const remarkDrafts = currentFreeTextDraft?.remarks ?? {};
+  const isOptionNoProduction = ({ record }) => freeTextSettings.isNoProduction ?? record?.isNoProduction ?? false;
+  const getCalculatedValue = (calculation, itemId) => calculateInspectionResult(calculation, (label) => {
+    const source = freeTextSources.get(inspectionOptionKey(label));
+    return source && !isOptionNoProduction(source) ? getFreeTextValue(source, itemId, "resultValue") : null;
+  });
+  const remarkEligibleColumns = Object.keys(remarkDrafts).length
+    ? manualFreeTextColumns.filter((column) => !isOptionNoProduction(column))
+    : [];
+  const remarkTargets = remarkEligibleColumns.filter((column) =>
+    column.record || Object.values(currentFreeTextDraft?.columns.get(column.label)?.values ?? {})
+      .some(({ resultValue }) => resultValue?.trim())
+  );
+  // A remark-only edit on an empty table needs one option record to store it.
+  if (!remarkTargets.length && remarkEligibleColumns.length) remarkTargets.push(remarkEligibleColumns[0]);
+
+  const freeTextOptionsToSave = manualFreeTextColumns.flatMap((column) => {
+    const { record, label } = column;
+    const draft = currentFreeTextDraft?.columns.get(label);
+    const isNoProduction = isOptionNoProduction(column);
+    if (!hasInspectionRows && !isNoProduction) return [];
+    const shift = freeTextSettings.shift ?? record?.shift ?? submission?.shift ?? "1";
+    const note = buildInspectionNote(freeTextSettings.note ?? record?.note);
+    const settingsChanged = record && (
+      shift !== (record.shift ?? submission?.shift ?? "1") ||
+      note !== buildInspectionNote(record.note) ||
+      isNoProduction !== !!record.isNoProduction
+    );
+    const cellsChanged = Object.entries(draft?.values ?? {}).some(([itemId, fields]) =>
+      Object.entries(fields).some(([field, value]) => value.trim() !== (column.values[itemId]?.[field] ?? "").trim())
+    );
+    const applyRemarks = remarkTargets.includes(column);
+    const remarksChanged = applyRemarks && Object.entries(remarkDrafts).some(([itemId, remark]) =>
+      remark.trim() !== (column.values[itemId]?.remark ?? "").trim()
+    );
+    if (!markAllNoProduction && !settingsChanged && !cellsChanged && !remarksChanged) return [];
+
+    const values = isNoProduction ? [] : templateItems.map((item) => ({
+      templateItemId: item.id,
+      resultValue: getFreeTextValue(column, item.id, "resultValue"),
+      remark: (applyRemarks ? remarkDrafts[item.id] : undefined) ?? column.values[item.id]?.remark ?? ""
+    })).filter((value) => value.resultValue.trim() || value.remark.trim());
+    if (!record && !draft?.recordId && !isNoProduction && !values.length) return [];
+
+    const remarkVersion = remarksChanged ? currentFreeTextDraft.remarkVersions.get(label) : undefined;
+    const version = draft && draft.expectedUpdatedAt !== (record?.updatedAt ?? null) ? draft : remarkVersion ?? draft;
+    return [{
+      label,
+      recordId: version ? version.recordId : record?.id ?? null,
+      expectedUpdatedAt: version ? version.expectedUpdatedAt : record?.updatedAt ?? null,
+      inspectionDate: record?.inspectionDate ?? submission?.inspectionDate ?? null,
+      shift,
+      note,
+      isNoProduction,
+      values
+    }];
+  });
+  const productionStatusChanges = manualFreeTextColumns.filter(({ record }) => record && (
+    freeTextSettings.isNoProduction !== undefined && !!record.isNoProduction !== freeTextSettings.isNoProduction
+  ));
+
+  const handleSaveFreeText = async (confirmed = false) => {
+    if (isFreeTextDisabled || !freeTextOptionsToSave.length) return;
+    if (confirmed !== true && productionStatusChanges.length > 0 && markAllNoProduction) {
+      setConfirmNoProduction(true);
+      return;
+    }
+    setConfirmNoProduction(false);
+    setFreeTextSaveError(null);
+    setIsRefreshingFreeText(true);
+    try {
+      await saveFreeTextMutation.mutateAsync({
+        recordType: checksheetMode,
+        templateId: freeTextTemplateId ? Number(freeTextTemplateId) : null,
+        markAllNoProduction,
+        options: freeTextOptionsToSave
+      });
+      const refreshed = await refetchSubmission({ cancelRefetch: false });
+      setFreeTextDrafts(null);
+      if (refreshed.isError) {
+        setFreeTextSaveError({ scope: freeTextScope, message: "Inspection options were saved, but the table could not refresh." });
+      }
+    } catch (error) {
+      setFreeTextSaveError({ scope: freeTextScope, message: error.message || "Inspection options could not be saved." });
+    } finally {
+      setIsRefreshingFreeText(false);
+    }
+  };
+
+  const handleOpenJigNoCheckDialog = (itemId, column = null) => {
+    const resultValue = column ? getFreeTextValue(column, itemId, "resultValue") : getEntryValue(itemId, "resultValue");
+    const rows = parseJigNoCheckValue(resultValue);
     setActiveJigNoCheckItemId(itemId);
+    setActiveJigNoCheckOption(column?.label ?? null);
     setJigNoCheckRows(rows.length ? rows : [createEmptyJigNoCheckRow()]);
   };
 
   const handleCloseJigNoCheckDialog = () => {
     setActiveJigNoCheckItemId(null);
+    setActiveJigNoCheckOption(null);
     setJigNoCheckRows([createEmptyJigNoCheckRow()]);
   };
 
@@ -1212,9 +1420,13 @@ export default function ChecksheetSubmissionDetailPage() {
       return;
     }
 
-    handleInspectionValueChange(activeJigNoCheckItemId, {
-      resultValue: serializeJigNoCheckValue(jigNoCheckRows)
-    });
+    const patch = { resultValue: serializeJigNoCheckValue(jigNoCheckRows) };
+    const column = freeTextColumns.find(({ label }) => label === activeJigNoCheckOption);
+    if (column) {
+      handleFreeTextChange(column, activeJigNoCheckItemId, patch);
+    } else if (!activeJigNoCheckOption) {
+      handleInspectionValueChange(activeJigNoCheckItemId, patch);
+    }
     handleCloseJigNoCheckDialog();
   };
 
@@ -1227,6 +1439,7 @@ export default function ChecksheetSubmissionDetailPage() {
   };
 
   const handleSaveInspectionRecord = (confirmed = false) => {
+    if (!hasInspectionRows && !isNoProduction) return;
     if (isNoProduction && confirmed !== true && (selectedInspectionRecord?.values ?? []).some((value) => value.resultValue?.trim() || value.remark?.trim())) {
       setConfirmNoProduction(true);
       return;
@@ -1237,12 +1450,11 @@ export default function ChecksheetSubmissionDetailPage() {
       : inspectionEntryMode === "weekly"
         ? inspectionDate || selectedInspectionRecord?.inspectionDate || submission?.inspectionDate || null
         : inspectionDate || selectedInspectionRecord?.inspectionDate || submission?.inspectionDate || null;
-    const isEntryCodeMode = inspectionEntryMode === "board" || inspectionEntryMode === "free_text";
     const payload = {
       recordType: checksheetMode,
-      templateId: selectedTemplateId ? Number(selectedTemplateId) : undefined,
+      templateId: resolvedTemplateId ? Number(resolvedTemplateId) : undefined,
       inspectionDate: resolvedInspectionDate,
-      boardCode: isEntryCodeMode ? (inspectionEntryMode === "board" ? normalizeBoardCode(boardCode) : boardCode.trim()) || null : null,
+      boardCode: inspectionEntryMode === "board" ? normalizeBoardCode(boardCode) || null : null,
       machineCodes: inspectionEntryMode === "board" ? selectedInspectionMachineCodes : [],
       shift: inspectionShift || null,
       note: buildInspectionNote(inspectionNote),
@@ -1363,7 +1575,7 @@ export default function ChecksheetSubmissionDetailPage() {
     setActiveRepairDialogKey("");
   };
 
-  const canApproveInspectionStep = (step) => {
+  const canApproveInspectionStep = (step, currentDaySummary) => {
     if (!currentDaySummary?.recordId) return false;
     if (isMonthlyViewPlaceholder || !step.isAssignedApprover) return false;
 
@@ -1373,6 +1585,88 @@ export default function ChecksheetSubmissionDetailPage() {
     return approvalSteps
       .filter((entry) => entry.stepOrder < step.stepOrder)
       .every((entry) => currentDaySummary.approvals?.some((approval) => approval.stepId === entry.id));
+  };
+
+  const renderInspectionApproval = (record, shared = false) => {
+    if (shared && freeTextRecords.length) {
+      if (isMonthlyViewLoading || isMonthlyViewPlaceholder) {
+        return <Typography color="text.secondary">Loading regular approval…</Typography>;
+      }
+      if (isMonthlyViewError || !monthlyView) {
+        return <Alert severity="error">Regular approval could not be loaded. Refresh the page to try again.</Alert>;
+      }
+      if (monthlyView.regularOptionsApproval === undefined) {
+        return <Alert severity="warning">The API hasn’t returned shared approval data for these saved options. Refresh after the API is updated.</Alert>;
+      }
+      if (!monthlyView.regularOptionsApproval?.recordId) {
+        return <Alert severity="warning">The saved options could not be matched to this template’s regular approval.</Alert>;
+      }
+    }
+
+    const currentDaySummary = shared ? monthlyView?.regularOptionsApproval
+      : monthlyView?.daySummaries?.find((entry) => entry.recordId === record?.id);
+    return (shared ? currentDaySummary?.recordId : record?.id) ? (
+      <Stack spacing={1.5}>
+        {!shared && <Typography variant="body2">
+          {inspectionEntryMode === "board" ? (
+            <>
+              <strong>Board Code:</strong> {getRecordBoardCode(record) || "-"} | <strong>Shift:</strong> {currentDaySummary?.shift || record.shift || "-"} | <strong>Machine Record:</strong> {record.machineCodes?.join(", ") || "-"}
+            </>
+          ) : inspectionEntryMode === "weekly" ? (
+            <>
+              <strong>Week:</strong> Week {getWeekOfMonth(record.inspectionDate)} | <strong>Shift:</strong> {currentDaySummary?.shift || record.shift || "-"}
+            </>
+          ) : (
+            <>
+              <strong>Date:</strong> {record.inspectionDate || "-"} | <strong>Shift:</strong> {currentDaySummary?.shift || record.shift || "-"}
+            </>
+          )}
+        </Typography>}
+
+        {approvalSteps.length > 0 ? (
+          approvalSteps.map((step) => {
+            const approval = currentDaySummary?.approvals?.find((entry) => entry.stepId === step.id);
+            const canApprove = canApproveInspectionStep(step, currentDaySummary);
+
+            return (
+              <Paper key={step.id} variant="outlined" sx={{ p: 2 }}>
+                <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2} alignItems={{ md: "center" }}>
+                  <Typography fontWeight={600}>{step.stepName}</Typography>
+
+                  {approval ? (
+                    <Chip label="Approved" color="success" variant="outlined" />
+                  ) : canApprove ? (
+                    <Button
+                      variant="outlined"
+                      disabled={isInspectionMutationPending || deleteInspectionMutation.isPending}
+                      onClick={() => approveDailyStepMutation.mutate({ recordId: currentDaySummary.recordId, stepId: step.id })}
+                    >
+                      Approve
+                    </Button>
+                  ) : (
+                    <Chip
+                      label={!currentDaySummary?.recordId ? "Save record first"
+                        : !step.isAssignedApprover ? "Assigned approver required" : "Waiting for previous step"}
+                      variant="outlined"
+                    />
+                  )}
+                </Stack>
+              </Paper>
+            );
+          })
+        ) : !monthlyView ? (
+          <Typography variant="body2" color="text.secondary">Loading approval steps...</Typography>
+        ) : (
+          <Typography variant="body2" color="text.secondary">
+            No {checksheetMode === "regular" ? "regular" : "daily"} approval steps are configured on this checksheet template.
+          </Typography>
+        )}
+      </Stack>
+    ) : (
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+        Save a {checksheetMode === "regular" ? "regular" : "daily"} inspection record first to start approval.
+      </Typography>
+    );
   };
 
   const headerDetails = [
@@ -1528,13 +1822,16 @@ export default function ChecksheetSubmissionDetailPage() {
                     const nextMode = event.target.value;
                     setSelectedMode(nextMode);
                     setSelectedTemplateId("");
-                    updateSubmissionMutation.mutate({
-                      machineCode: submission.machineCode,
-                      checksheetMode: nextMode,
-                      inspectionDate: submission.inspectionDate,
-                      shift: submission.shift,
-                      groupCodes: submission.groupCodes ?? []
-                    });
+                    if (isDraft && !baseSubmission?.submittedAt &&
+                        (currentMachine?.modes ?? []).some((mode) => normalizeChecksheetMode(mode) === nextMode)) {
+                      updateSubmissionMutation.mutate({
+                        machineCode: submission.machineCode,
+                        checksheetMode: nextMode,
+                        inspectionDate: submission.inspectionDate,
+                        shift: submission.shift,
+                        groupCodes: submission.groupCodes ?? []
+                      }, { onError: () => setSelectedMode(baseSubmission.checksheetMode) });
+                    }
                   }}
                   sx={{ gap: 1.5, flexWrap: "wrap" }}
                 >
@@ -1551,7 +1848,7 @@ export default function ChecksheetSubmissionDetailPage() {
                     >
                       <FormControlLabel
                         value={mode}
-                        disabled={!isDraft || updateSubmissionMutation.isPending}
+                        disabled={updateSubmissionMutation.isPending || saveFreeTextMutation.isPending || isRefreshingFreeText}
                         control={<Radio size="small" />}
                         label={String(mode).toUpperCase()}
                         sx={{
@@ -1576,6 +1873,7 @@ export default function ChecksheetSubmissionDetailPage() {
                   size="small"
                   label="Checksheet"
                   value={selectedTemplateId}
+                  disabled={saveFreeTextMutation.isPending || isRefreshingFreeText}
                   onChange={(event) => setSelectedTemplateId(event.target.value)}
                   sx={{ minWidth: { xs: "100%", md: 320 } }}
                 >
@@ -1585,11 +1883,6 @@ export default function ChecksheetSubmissionDetailPage() {
                     </MenuItem>
                   ))}
                 </TextField>
-              )}
-              {!isDraft && (
-                <Typography variant="caption" color="text.secondary">
-                  Mode can only be changed in DRAFT status.
-                </Typography>
               )}
             </Stack>
 
@@ -1635,7 +1928,7 @@ export default function ChecksheetSubmissionDetailPage() {
           <Paper variant="outlined" sx={{ p: 3 }}>
             <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2} sx={{ mb: 2 }}>
               <Box>
-                <Typography variant="h6">Inspection Entry</Typography>
+                <Typography variant="h6">{isFreeText ? "Inspection Results" : "Inspection Entry"}</Typography>
               </Box>
               <Stack
                 direction={{ xs: "column", md: "row" }}
@@ -1677,21 +1970,7 @@ export default function ChecksheetSubmissionDetailPage() {
                       sx={{ width: { xs: "100%", md: 180 }, flexShrink: 0 }}
                     />
                   </Stack>
-                ) : inspectionEntryMode === "free_text" ? (
-                  <TextField
-                    select
-                    label="Inspection Entry"
-                    value={boardCode}
-                    onChange={(event) => setBoardCode(event.target.value)}
-                    size="small"
-                    fullWidth
-                    sx={{ flex: 1, minWidth: 0 }}
-                  >
-                    {freeTextEntryOptions.map((option) => (
-                      <MenuItem key={option.label} value={option.label}>{option.label}</MenuItem>
-                    ))}
-                  </TextField>
-                ) : inspectionEntryMode === "weekly" ? (
+                ) : isFreeText ? null : inspectionEntryMode === "weekly" ? (
                   <TextField
                     select
                     label="Inspection Week"
@@ -1723,8 +2002,14 @@ export default function ChecksheetSubmissionDetailPage() {
                 <TextField
                   select
                   label="Shift"
-                  value={inspectionShift}
-                  onChange={(event) => setInspectionShift(event.target.value)}
+                  value={isFreeText
+                    ? freeTextSettings.shift ?? (savedShifts.size > 1 ? "" : [...savedShifts][0] ?? submission.shift ?? "1")
+                    : inspectionShift}
+                  onChange={(event) => isFreeText
+                    ? handleFreeTextSettingChange("shift", event.target.value)
+                    : setInspectionShift(event.target.value)}
+                  disabled={isFreeText && isFreeTextDisabled}
+                  helperText={isFreeText && savedShifts.size > 1 && freeTextSettings.shift === undefined ? "Varies by option" : undefined}
                   size="small"
                   fullWidth
                   sx={{ width: { xs: "100%", md: 96 }, flexShrink: 0 }}
@@ -1737,29 +2022,69 @@ export default function ChecksheetSubmissionDetailPage() {
             </Stack>
 
             <FormControlLabel
-              control={<Checkbox checked={isNoProduction} onChange={(event) => setIsNoProduction(event.target.checked)} disabled={!isDraft || isInspectionMutationPending} />}
+              control={<Checkbox
+                checked={isFreeText ? sharedNoProduction : isNoProduction}
+                indeterminate={isFreeText && mixedProduction}
+                onChange={(event) => isFreeText
+                  ? handleFreeTextSettingChange("isNoProduction", event.target.checked)
+                  : setIsNoProduction(event.target.checked)}
+                disabled={isFreeText ? isFreeTextDisabled : !isDraft || isInspectionMutationPending}
+              />}
               label="No production"
             />
             {isNoProduction && <Alert severity="info" sx={{ mb: 2 }}>No production for this inspection slot. Item results are not required. Approval is still required.</Alert>}
+            {isFreeText && sharedNoProduction && (
+              <Alert severity="info" sx={{ mb: 2 }}>Save All marks every manual option as No production. Approval is still required.</Alert>
+            )}
+            {isFreeText && productionStatusChanges.length > 0 && (
+              <Alert severity="warning" sx={{ mb: 2 }}>
+                Saving the production status change resets approvals for {productionStatusChanges.map(({ label }) => label).join(", ")}.
+              </Alert>
+            )}
             {!!selectedInspectionRecord?.isNoProduction !== isNoProduction && selectedInspectionRecord && (
               <Alert severity="warning" sx={{ mb: 2 }}>Saving this production status change will reset this entry's approvals.</Alert>
             )}
             <TextField
               label="Note"
-              value={inspectionNote}
-              onChange={(event) => setInspectionNote(event.target.value)}
+              value={isFreeText ? freeTextSettings.note ?? (savedNotes.size === 1 ? [...savedNotes][0] : "") : inspectionNote}
+              onChange={(event) => isFreeText
+                ? handleFreeTextSettingChange("note", event.target.value)
+                : setInspectionNote(event.target.value)}
+              helperText={isFreeText && savedNotes.size > 1 && freeTextSettings.note === undefined ? "Varies by option" : undefined}
+              disabled={isFreeText && isFreeTextDisabled}
               multiline
               minRows={2}
               fullWidth
               sx={{ mb: 2 }}
             />
 
-            <Box sx={{ display: isNoProduction ? "none" : "block", overflowX: "auto", mx: -1.5, px: 1.5 }}>
+            {!hasInspectionRows && !isPlaceholderData && (
+              <Stack spacing={2}>
+                <Alert severity="info">
+                  {isDraft && isOwner
+                    ? "Use Add Template Rows before entering inspection results."
+                    : "No inspection rows have been added."}
+                </Alert>
+                {referenceItem && templateColumns.map((column) => {
+                  const value = referenceItem.data?.[column.columnKey];
+                  return value && isTemplateImageCell(column, referenceItem, value) ? (
+                    <Box key={column.columnKey} sx={{ overflowX: "auto" }}>
+                      <TemplateItemCellContent column={column} item={referenceItem} value={value} />
+                    </Box>
+                  ) : null;
+                })}
+              </Stack>
+            )}
+            {hasInspectionRows && (isFreeText || !isNoProduction) && (
+            <Box sx={{ overflowX: "auto", mx: -1.5, px: 1.5 }}>
               <TableContainer component={Paper} variant="outlined" sx={{ width: "100%", overflowX: "auto" }}>
                 <Table
                   size="small"
                   sx={{
-                    minWidth: inspectionTableMinWidth,
+                    minWidth: isFreeText
+                      ? Math.max(860, templateColumnWidths.reduce((total, width) => total + width, 0) +
+                          freeTextColumns.length * ENTRY_COLUMN_WIDTH + REMARK_COLUMN_WIDTH)
+                      : inspectionTableMinWidth,
                     tableLayout: "auto",
                     "& .MuiTableCell-root": {
                       borderRight: 1,
@@ -1792,13 +2117,37 @@ export default function ChecksheetSubmissionDetailPage() {
                           {column.label}
                         </TableCell>
                       ))}
-                      <TableCell sx={{ width: ENTRY_COLUMN_WIDTH, minWidth: ENTRY_COLUMN_WIDTH, pl: 2 }}>Entry</TableCell>
-                      <TableCell sx={{ width: REMARK_COLUMN_WIDTH, minWidth: REMARK_COLUMN_WIDTH, pl: 2 }}>Remark</TableCell>
+                      {isFreeText ? freeTextColumns.map(({ label, record }) => (
+                        <TableCell key={label} scope="col" sx={{ width: ENTRY_COLUMN_WIDTH, minWidth: ENTRY_COLUMN_WIDTH, pl: 2 }}>
+                          <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
+                            <span>{label}</span>
+                            {isDraft && record && (
+                              <IconButton
+                                aria-label={`Delete ${label} inspection entry`}
+                                color="error"
+                                size="small"
+                                disabled={isFreeTextDisabled}
+                                onClick={() => setDeleteTarget({ type: "inspection", id: record.id, label })}
+                              >
+                                <DeleteOutlineIcon fontSize="small" />
+                              </IconButton>
+                            )}
+                          </Stack>
+                        </TableCell>
+                      )) : (
+                        <TableCell sx={{ width: ENTRY_COLUMN_WIDTH, minWidth: ENTRY_COLUMN_WIDTH, pl: 2 }}>Entry</TableCell>
+                      )}
+                      <TableCell scope="col" sx={{ width: REMARK_COLUMN_WIDTH, minWidth: REMARK_COLUMN_WIDTH, pl: 2 }}>Remark</TableCell>
                     </TableRow>
                   </TableHead>
                   <TableBody>
                     {templateItems.map((item, rowIndex) => {
-                      const effectiveValueType = getEffectiveValueType(item);
+                      const savedRemarks = freeTextColumns.flatMap((column) => {
+                        const remark = column.values[item.id]?.remark?.trim();
+                        return remark ? [{ label: column.label, remark }] : [];
+                      });
+                      const distinctRemarks = new Set(savedRemarks.map(({ remark }) => remark));
+                      const mixedRemarks = distinctRemarks.size > 1 && remarkDrafts[item.id] === undefined;
                       return (
                         <TableRow key={item.id} hover>
                           {templateColumns.map((column, columnIndex) => {
@@ -1834,93 +2183,58 @@ export default function ChecksheetSubmissionDetailPage() {
                               </TableCell>
                             );
                           })}
-                          <TableCell sx={{ width: ENTRY_COLUMN_WIDTH, minWidth: ENTRY_COLUMN_WIDTH, pl: 2 }}>
-                            {effectiveValueType === "fixed" ? (
-                              <ButtonGroup
-                                size="small"
-                                disabled={!isDraft || isInspectionMutationPending}
-                                sx={{ flexShrink: 0, whiteSpace: "nowrap" }}
-                              >
-                                {FIXED_OPTIONS.map((option) => {
-                                  const isSelected = getEntryValue(item.id, "resultValue") === option;
-                                  return (
-                                    <Button
-                                      key={`${item.id}-${option}`}
-                                      variant={isSelected ? "contained" : "outlined"}
-                                      onClick={() => handleInspectionValueChange(item.id, { resultValue: option })}
-                                      sx={{
-                                        px: 1,
-                                        fontSize: 12,
-                                        fontWeight: 600,
-                                        minWidth: 40,
-                                        whiteSpace: "nowrap"
-                                      }}
-                                    >
-                                      {option}
-                                    </Button>
-                                  );
-                                })}
-                              </ButtonGroup>
-                            ) : effectiveValueType === "number" ? (
-                              <TextField
+                          {isFreeText ? freeTextColumns.map((column) => (
+                            <TableCell key={column.label} sx={{ width: ENTRY_COLUMN_WIDTH, minWidth: ENTRY_COLUMN_WIDTH, pl: 2 }}>
+                              {column.calculation ? (
+                                <Typography
+                                  component="output"
+                                  aria-label={`${column.label} calculated result for item ${rowIndex + 1}`}
+                                  variant="body2"
+                                  fontWeight={600}
+                                >
+                                  {getCalculatedValue(column.calculation, item.id)}
+                                </Typography>
+                              ) : isOptionNoProduction(column) ? (
+                                <Typography variant="caption" color="text.secondary">No production</Typography>
+                              ) : (
+                                <InspectionResultInput
+                                  valueType={column.valueType}
+                                  value={getFreeTextValue(column, item.id, "resultValue")}
+                                  disabled={isFreeTextDisabled}
+                                  label={`${column.label} result for item ${rowIndex + 1}`}
+                                  onChange={(resultValue) => handleFreeTextChange(column, item.id, { resultValue })}
+                                  onOpenJigCheck={() => handleOpenJigNoCheckDialog(item.id, column)}
+                                />
+                              )}
+                            </TableCell>
+                          )) : (
+                            <TableCell sx={{ width: ENTRY_COLUMN_WIDTH, minWidth: ENTRY_COLUMN_WIDTH, pl: 2 }}>
+                              <InspectionResultInput
+                                valueType={item.valueType ?? "fixed"}
                                 value={getEntryValue(item.id, "resultValue")}
-                                onChange={(event) => handleInspectionValueChange(item.id, { resultValue: sanitizeNumberInput(event.target.value) })}
-                                placeholder="Enter number"
-                                size="small"
-                                fullWidth
                                 disabled={!isDraft || isInspectionMutationPending}
-                                inputProps={{ inputMode: "decimal", pattern: "[0-9]*[.]?[0-9]*" }}
+                                label={`Inspection result for item ${rowIndex + 1}`}
+                                onChange={(resultValue) => handleInspectionValueChange(item.id, { resultValue })}
+                                onOpenJigCheck={() => handleOpenJigNoCheckDialog(item.id)}
                               />
-                            ) : effectiveValueType === JIG_NO_CHECK_VALUE_TYPE ? (
-                              (() => {
-                                const jigNoCheckLines = formatJigNoCheckValue(getEntryValue(item.id, "resultValue"));
-                                return (
-                                  <Button
-                                    variant={jigNoCheckLines.length ? "contained" : "outlined"}
-                                    size="small"
-                                    fullWidth
-                                    disabled={!isDraft || isInspectionMutationPending}
-                                    onClick={() => handleOpenJigNoCheckDialog(item.id)}
-                                    sx={{
-                                      justifyContent: "flex-start",
-                                      textAlign: "left",
-                                      textTransform: "none",
-                                      whiteSpace: "normal"
-                                    }}
-                                  >
-                                    {jigNoCheckLines.length ? (
-                                      <Stack spacing={0.25} sx={{ alignItems: "flex-start" }}>
-                                        {jigNoCheckLines.map((line, lineIndex) => (
-                                          <Typography key={`${item.id}-jig-no-check-${lineIndex}`} variant="caption" component="span">
-                                            {line}
-                                          </Typography>
-                                        ))}
-                                      </Stack>
-                                    ) : (
-                                      "Input Point"
-                                    )}
-                                  </Button>
-                                );
-                              })()
-                            ) : (
-                              <TextField
-                                value={getEntryValue(item.id, "resultValue")}
-                                onChange={(e) => handleInspectionValueChange(item.id, { resultValue: e.target.value })}
-                                placeholder="Enter value"
-                                size="small"
-                                fullWidth
-                                disabled={!isDraft || isInspectionMutationPending}
-                              />
-                            )}
-                          </TableCell>
+                            </TableCell>
+                          )}
                           <TableCell sx={{ width: REMARK_COLUMN_WIDTH, minWidth: REMARK_COLUMN_WIDTH, pl: 2 }}>
                             <TextField
-                              value={getEntryValue(item.id, "remark")}
-                              onChange={(event) => handleInspectionValueChange(item.id, { remark: event.target.value })}
-                              placeholder="Remark"
+                              value={isFreeText
+                                ? remarkDrafts[item.id] ?? (distinctRemarks.size === 1 ? savedRemarks[0].remark : "")
+                                : getEntryValue(item.id, "remark")}
+                              onChange={(event) => isFreeText
+                                ? handleFreeTextRemarkChange(item.id, event.target.value)
+                                : handleInspectionValueChange(item.id, { remark: event.target.value })}
+                              placeholder={mixedRemarks ? "Varies by option" : "Remark"}
+                              title={mixedRemarks ? savedRemarks.map(({ label, remark }) => `${label}: ${remark}`).join("\n") : undefined}
+                              inputProps={{ "aria-label": `Remark for item ${rowIndex + 1}` }}
                               size="small"
                               fullWidth
-                              disabled={!isDraft || isInspectionMutationPending}
+                              disabled={isFreeText
+                                ? isFreeTextDisabled || sharedNoProduction || !manualFreeTextColumns.length
+                                : !isDraft || isInspectionMutationPending}
                             />
                           </TableCell>
                         </TableRow>
@@ -1930,9 +2244,13 @@ export default function ChecksheetSubmissionDetailPage() {
                 </Table>
               </TableContainer>
             </Box>
+            )}
 
+            {isFreeText && freeTextSaveError?.scope === freeTextScope && (
+              <Alert severity="error" sx={{ mt: 2 }}>{freeTextSaveError.message}</Alert>
+            )}
             <Stack direction={{ xs: "column", md: "row" }} justifyContent="flex-end" spacing={2} sx={{ mt: 2 }}>
-              {isDraft && selectedInspectionRecord && (
+              {!isFreeText && isDraft && selectedInspectionRecord && (
                 <Button
                   color="error"
                   variant="outlined"
@@ -1944,10 +2262,12 @@ export default function ChecksheetSubmissionDetailPage() {
               )}
               <Button
                 variant="contained"
-                disabled={!isDraft || !hasRequiredInspectionEntry || (!isNoProduction && !hasAnyInspectionValue) || isInspectionMutationPending}
-                onClick={handleSaveInspectionRecord}
+                disabled={isFreeText
+                  ? isFreeTextDisabled || !freeTextOptionsToSave.length
+                  : !isDraft || isPlaceholderData || (!isNoProduction && (!hasInspectionRows || !hasAnyInspectionValue)) || isInspectionMutationPending}
+                onClick={isFreeText ? handleSaveFreeText : handleSaveInspectionRecord}
               >
-                {isInspectionMutationPending ? "Saving..." : selectedInspectionRecord ? "Save Changes" : "Save Inspection Record"}
+                {isInspectionMutationPending ? "Saving..." : isFreeText ? "Save All" : selectedInspectionRecord ? "Save Changes" : "Save Inspection Record"}
               </Button>
             </Stack>
           </Paper>
@@ -1957,64 +2277,13 @@ export default function ChecksheetSubmissionDetailPage() {
               {checksheetMode === "regular" ? "Regular Approval" : "Daily Approval"}
             </Typography>
 
-            {selectedInspectionRecord?.id ? (
-              <Stack spacing={1.5}>
-                <Typography variant="body2">
-                  {inspectionEntryMode === "board" ? (
-                    <>
-                      <strong>Board Code:</strong> {getRecordBoardCode(selectedInspectionRecord) || "-"} | <strong>Shift:</strong> {currentDaySummary?.shift || selectedInspectionRecord.shift || "-"} | <strong>Machine Record:</strong> {selectedInspectionRecord.machineCodes?.join(", ") || "-"}
-                    </>
-                  ) : inspectionEntryMode === "weekly" ? (
-                    <>
-                      <strong>Week:</strong> Week {getWeekOfMonth(selectedInspectionRecord.inspectionDate)} | <strong>Shift:</strong> {currentDaySummary?.shift || selectedInspectionRecord.shift || "-"}
-                    </>
-                  ) : (
-                    <>
-                      <strong>Date:</strong> {selectedInspectionRecord.inspectionDate || "-"} | <strong>Shift:</strong> {currentDaySummary?.shift || selectedInspectionRecord.shift || "-"}
-                    </>
-                  )}
-                </Typography>
-
-                {approvalSteps.length > 0 ? (
-                  approvalSteps.map((step) => {
-                    const approval = currentDaySummary?.approvals?.find((entry) => entry.stepId === step.id);
-                    const canApprove = canApproveInspectionStep(step);
-
-                    return (
-                      <Paper key={step.id} variant="outlined" sx={{ p: 2 }}>
-                        <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" spacing={2} alignItems={{ md: "center" }}>
-                          <Typography fontWeight={600}>{step.stepName}</Typography>
-
-                          {approval ? (
-                            <Chip label="Approved" color="success" variant="outlined" />
-                          ) : canApprove ? (
-                            <Button
-                              variant="outlined"
-                              disabled={approveDailyStepMutation.isPending}
-                              onClick={() => approveDailyStepMutation.mutate({ recordId: currentDaySummary.recordId, stepId: step.id })}
-                            >
-                              Approve
-                            </Button>
-                          ) : (
-                            <Chip label={currentDaySummary?.recordId ? "Waiting previous step / assigned approver" : "Save record first"} variant="outlined" />
-                          )}
-                        </Stack>
-                      </Paper>
-                    );
-                  })
-                ) : !monthlyView ? (
-                  <Typography variant="body2" color="text.secondary">Loading approval steps...</Typography>
-                ) : (
-                  <Typography variant="body2" color="text.secondary">
-                    No {checksheetMode === "regular" ? "regular" : "daily"} approval steps are configured on this checksheet template.
-                  </Typography>
-                )}
-              </Stack>
-            ) : (
-              <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-                Save a {checksheetMode === "regular" ? "regular" : "daily"} inspection record first to start approval.
-              </Typography>
-            )}
+            {isFreeText && checksheetMode === "regular" ? renderInspectionApproval(null, true)
+              : isFreeText && freeTextRecords.length ? freeTextColumns.filter(({ record }) => record).map(({ label, record }) => (
+              <Accordion key={record.id} disableGutters variant="outlined">
+                <AccordionSummary expandIcon={<ExpandMoreIcon />}>{label}</AccordionSummary>
+                <AccordionDetails>{renderInspectionApproval(record)}</AccordionDetails>
+              </Accordion>
+            )) : renderInspectionApproval(selectedInspectionRecord)}
           </Paper>
 
           <Paper variant="outlined" sx={{ p: 3 }}>
@@ -2285,10 +2554,12 @@ export default function ChecksheetSubmissionDetailPage() {
         <ConfirmationDialog
           open={confirmNoProduction}
           title="Replace inspection results?"
-          text="Saving No production will remove the saved item results for this slot. Changing production status also resets its approvals."
+          text={isFreeText
+            ? `Saving No production will remove saved results and reset approvals for ${productionStatusChanges.map(({ label }) => label).join(", ")}. Every manual option will be marked No production.`
+            : "Saving No production will remove the saved item results for this slot. Changing production status also resets its approvals."}
           confirmText="Save no production"
           onConfirmDialogClose={() => setConfirmNoProduction(false)}
-          onYesClick={() => handleSaveInspectionRecord(true)}
+          onYesClick={() => isFreeText ? handleSaveFreeText(true) : handleSaveInspectionRecord(true)}
         />
 
         <ConfirmationDialog
@@ -2309,7 +2580,9 @@ export default function ChecksheetSubmissionDetailPage() {
         <ConfirmationDialog
           open={!!deleteTarget}
           title="Delete Record"
-          text={deleteTarget?.type === "submission" ? "Delete this DRAFT checksheet transaction?" : "Delete this checksheet record?"}
+          text={deleteTarget?.label
+            ? `Delete the inspection record for ${deleteTarget.label}?`
+            : deleteTarget?.type === "submission" ? "Delete this DRAFT checksheet transaction?" : "Delete this checksheet record?"}
           confirmText="Delete"
           confirmColor="error"
           isLoading={deleteInspectionMutation.isPending || deleteRepairMutation.isPending || deleteSubmissionMutation.isPending}
@@ -2323,7 +2596,21 @@ export default function ChecksheetSubmissionDetailPage() {
               return;
             }
             if (deleteTarget.type === "inspection") {
-              deleteInspectionMutation.mutate(deleteTarget.id, { onSuccess: () => setDeleteTarget(null) });
+              deleteInspectionMutation.mutate(deleteTarget.id, {
+                onSuccess: () => {
+                  if (deleteTarget.label) {
+                    setFreeTextDrafts((current) => {
+                      if (current?.scope !== freeTextScope) return current;
+                      const columns = new Map(current.columns);
+                      columns.delete(deleteTarget.label);
+                      const remarkVersions = new Map(current.remarkVersions);
+                      remarkVersions.delete(deleteTarget.label);
+                      return { ...current, columns, remarkVersions };
+                    });
+                  }
+                  setDeleteTarget(null);
+                }
+              });
               return;
             }
             deleteRepairMutation.mutate(deleteTarget.id, { onSuccess: () => setDeleteTarget(null) });

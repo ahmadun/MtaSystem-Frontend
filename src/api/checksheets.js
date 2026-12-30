@@ -310,6 +310,11 @@ export const createInspectionRecord = async (submissionId, data) => {
   return response.data;
 };
 
+export const saveFreeTextInspectionRecords = async (submissionId, data) => {
+  const response = await apiClient.post(`/checksheet-submissions/${submissionId}/inspection-records/free-text-batch`, data);
+  return response.data;
+};
+
 export const updateInspectionRecord = async (submissionId, recordId, data) => {
   const response = await apiClient.put(`/checksheet-submissions/${submissionId}/inspection-records/${recordId}`, data);
   return response.data;

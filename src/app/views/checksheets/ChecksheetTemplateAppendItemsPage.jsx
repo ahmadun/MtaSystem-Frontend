@@ -48,7 +48,7 @@ const ITEM_CELL_TYPES_KEY = "__cellTypes";
 function createItemFromColumns(columns, sortOrder) {
   const next = { sortOrder, valueType: "fixed" };
   columns.forEach((column) => {
-    next[column.columnKey] = column.columnKey === "itemNo" ? String(sortOrder + 1) : "";
+    next[column.columnKey] = isItemNumberColumn(column) ? String(sortOrder + 1) : "";
   });
   return next;
 }
@@ -410,7 +410,7 @@ export default function ChecksheetTemplateAppendItemsPage() {
   const addRow = () => {
     setNewItems((current) => {
       const nextSortOrder = maxSortOrder + current.length + 1;
-      const sourceItem = current[current.length - 1] ?? existingItems[existingItems.length - 1] ?? null;
+      const sourceItem = current[current.length - 1] ?? existingItems[existingItems.length - 1] ?? template?.referenceItem;
       return [...current, createItemFromSource(columns, sourceItem, nextSortOrder)];
     });
   };

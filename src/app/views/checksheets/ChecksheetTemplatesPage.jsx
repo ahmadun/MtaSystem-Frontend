@@ -1,3 +1,4 @@
+import { INSPECTION_CALCULATIONS, MAX_CALCULATION_DECIMAL_PLACES, inspectionOptionKey, parseInspectionEntryOptions } from "./inspection-entry-options";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
@@ -212,32 +213,6 @@ function serializeColumnOptions(column) {
   });
 }
 
-function parseInspectionEntryOptions(optionsJson) {
-  if (!optionsJson) {
-    return [];
-  }
-
-  try {
-    const parsed = JSON.parse(optionsJson);
-    return Array.isArray(parsed)
-      ? parsed
-        .map((option) => {
-          if (typeof option === "string") {
-            return { label: option.trim(), valueType: "free_text" };
-          }
-
-          return {
-            label: String(option?.label ?? "").trim(),
-            valueType: ITEM_VALUE_TYPES.some((item) => item.value === option?.valueType) ? option.valueType : "free_text"
-          };
-        })
-        .filter((option) => option.label)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 function serializeInspectionEntryOptions(options) {
   const normalized = [];
   (options ?? []).forEach((option) => {
@@ -248,10 +223,58 @@ function serializeInspectionEntryOptions(options) {
 
     normalized.push({
       label,
-      valueType: ITEM_VALUE_TYPES.some((item) => item.value === option?.valueType) ? option.valueType : "free_text"
+      valueType: ITEM_VALUE_TYPES.some((item) => item.value === option?.valueType) ? option.valueType : "free_text",
+      ...(option.calculation ? { calculation: option.calculation } : {})
     });
   });
   return normalized.length ? JSON.stringify(normalized) : null;
+}
+
+function getNumericSourceOptions(options, targetIndex) {
+  const seen = new Set();
+  return options.flatMap((option, index) => {
+    const label = option.label.trim();
+    const key = inspectionOptionKey(label);
+    if (!key || seen.has(key) || index === targetIndex || option.calculation || option.valueType !== "number") return [];
+    seen.add(key);
+    return [label];
+  });
+}
+
+function getInspectionOptionsError(options) {
+  const labels = options.map(({ label }) => inspectionOptionKey(label)).filter(Boolean);
+  if (new Set(labels).size !== labels.length) return "Inspection option names must be unique.";
+
+  for (const [index, option] of options.entries()) {
+    if (!option.calculation) continue;
+    const { sourceLabels, decimalPlaces } = option.calculation;
+    const available = new Set(getNumericSourceOptions(options, index).map(inspectionOptionKey));
+    if (!option.label.trim() || !sourceLabels?.length || sourceLabels.some((label) => !available.has(inspectionOptionKey(label)))) {
+      return "Name each calculated option and select at least one numeric source.";
+    }
+    if (!Number.isInteger(decimalPlaces) || decimalPlaces < 0 || decimalPlaces > MAX_CALCULATION_DECIMAL_PLACES) {
+      return `Decimal places must be a whole number from 0 to ${MAX_CALCULATION_DECIMAL_PLACES}.`;
+    }
+  }
+  return "";
+}
+
+function editInspectionOptions(options, index, patch) {
+  const previous = options[index];
+  const oldKey = inspectionOptionKey(previous.label);
+  const updated = patch ? { ...previous, ...patch } : null;
+  const canBeSource = updated?.valueType === "number" && !updated.calculation;
+
+  return options.flatMap((option, optionIndex) => {
+    if (optionIndex === index) return updated ? [updated] : [];
+    if (!option.calculation) return [option];
+
+    const sourceLabels = option.calculation.sourceLabels.flatMap((label) => {
+      if (inspectionOptionKey(label) !== oldKey) return [label];
+      return canBeSource ? [updated.label.trim()] : [];
+    });
+    return [{ ...option, calculation: { ...option.calculation, sourceLabels } }];
+  });
 }
 
 function normalizeColumnType(columnType) {
@@ -778,7 +801,7 @@ function buildInitialForm(template) {
       description: "",
       isActive: true,
       columns,
-      items: [createItemFromColumns(columns, 0)],
+      items: [],
       dailyApprovalSteps: [],
       regularApprovalSteps: []
     };
@@ -913,13 +936,20 @@ function TemplateEditor({ open = true, mode, templateId, onClose, onSaved, embed
     onClose();
   };
 
+  const inspectionOptionsError = form.inspectionEntryMode === "free_text"
+    ? getInspectionOptionsError(form.inspectionEntryOptions)
+    : "";
+  const changeInspectionOption = (index, patch) => setForm((current) => {
+    const options = editInspectionOptions(current.inspectionEntryOptions, index, patch);
+    return { ...current, inspectionEntryOptions: options.length ? options : [{ label: "", valueType: "free_text" }] };
+  });
   const canSubmit =
     form.name.trim() &&
     form.checksheetMode &&
     form.columns.length > 0 &&
     form.columns.every((column) => column.columnKey.trim() && column.label.trim()) &&
     (form.inspectionEntryMode !== "free_text" || form.inspectionEntryOptions.some((option) => option.label.trim())) &&
-    form.items.length > 0;
+    !inspectionOptionsError;
 
   useEffect(() => {
     setSelectedItemIndex((currentIndex) => {
@@ -1142,57 +1172,91 @@ function TemplateEditor({ open = true, mode, templateId, onClose, onSaved, embed
                   </Button>
                 </Stack>
                 <Stack spacing={1}>
-                  {(form.inspectionEntryOptions ?? [{ label: "", valueType: "free_text" }]).map((option, optionIndex) => (
-                    <Stack key={`inspection-entry-option-${optionIndex}`} direction="row" spacing={1} alignItems="center">
-                      <TextField
-                        label={`Option ${optionIndex + 1}`}
-                        value={option.label}
-                        onChange={(event) => {
-                          const nextValue = event.target.value;
-                          setForm((current) => ({
-                            ...current,
-                            inspectionEntryOptions: (current.inspectionEntryOptions ?? [{ label: "", valueType: "free_text" }]).map((currentOption, currentIndex) =>
-                              currentIndex === optionIndex ? { ...currentOption, label: nextValue } : currentOption
-                            )
-                          }));
-                        }}
-                        size="small"
-                        fullWidth
-                      />
-                      <TextField
-                        select
-                        label="Answer Type"
-                        value={option.valueType ?? "free_text"}
-                        onChange={(event) => {
-                          const nextValueType = event.target.value;
-                          setForm((current) => ({
-                            ...current,
-                            inspectionEntryOptions: (current.inspectionEntryOptions ?? [{ label: "", valueType: "free_text" }]).map((currentOption, currentIndex) =>
-                              currentIndex === optionIndex ? { ...currentOption, valueType: nextValueType } : currentOption
-                            )
-                          }));
-                        }}
-                        size="small"
-                        sx={{ minWidth: 190 }}
-                      >
-                        {ITEM_VALUE_TYPES.map((typeOption) => (
-                          <MenuItem key={typeOption.value} value={typeOption.value}>{typeOption.label}</MenuItem>
-                        ))}
-                      </TextField>
-                      <IconButton
-                        color="error"
-                        onClick={() => setForm((current) => ({
-                          ...current,
-                          inspectionEntryOptions: (current.inspectionEntryOptions ?? [{ label: "", valueType: "free_text" }]).filter((_, currentIndex) => currentIndex !== optionIndex).length
-                            ? (current.inspectionEntryOptions ?? [{ label: "", valueType: "free_text" }]).filter((_, currentIndex) => currentIndex !== optionIndex)
-                            : [{ label: "", valueType: "free_text" }]
-                        }))}
-                      >
-                        <DeleteOutlineIcon fontSize="small" />
-                      </IconButton>
+                  {form.inspectionEntryOptions.map((option, optionIndex) => (
+                    <Stack key={`inspection-entry-option-${optionIndex}`} spacing={1} sx={{ pb: option.calculation ? 1 : 0 }}>
+                      <Stack direction="row" spacing={1} alignItems="center">
+                        <TextField
+                          label={`Option ${optionIndex + 1}`}
+                          value={option.label}
+                          onChange={(event) => changeInspectionOption(optionIndex, { label: event.target.value })}
+                          size="small"
+                          fullWidth
+                        />
+                        <TextField
+                          select
+                          label="Answer Type"
+                          value={option.calculation ? "calculated" : option.valueType ?? "free_text"}
+                          onChange={(event) => {
+                            const nextValueType = event.target.value;
+                            changeInspectionOption(optionIndex, nextValueType === "calculated"
+                              ? { valueType: "number", calculation: { operation: "average", sourceLabels: [], decimalPlaces: 2 } }
+                              : { valueType: nextValueType, calculation: undefined });
+                          }}
+                          size="small"
+                          sx={{ minWidth: 190 }}
+                        >
+                          {ITEM_VALUE_TYPES.map((typeOption) => (
+                            <MenuItem key={typeOption.value} value={typeOption.value}>{typeOption.label}</MenuItem>
+                          ))}
+                          <MenuItem value="calculated">Calculated number</MenuItem>
+                        </TextField>
+                        <IconButton
+                          color="error"
+                          aria-label={`Delete option ${optionIndex + 1}`}
+                          onClick={() => changeInspectionOption(optionIndex, null)}
+                        >
+                          <DeleteOutlineIcon fontSize="small" />
+                        </IconButton>
+                      </Stack>
+                      {option.calculation && (
+                        <Stack direction={{ xs: "column", sm: "row" }} spacing={1}>
+                          <TextField
+                            select
+                            size="small"
+                            label="Calculation"
+                            value={option.calculation.operation}
+                            onChange={(event) => changeInspectionOption(optionIndex, {
+                              calculation: { ...option.calculation, operation: event.target.value }
+                            })}
+                            sx={{ minWidth: 145 }}
+                          >
+                            {INSPECTION_CALCULATIONS.map(({ value, label }) => <MenuItem key={value} value={value}>{label}</MenuItem>)}
+                          </TextField>
+                          <TextField
+                            select
+                            fullWidth
+                            size="small"
+                            label="Numeric sources"
+                            value={option.calculation.sourceLabels}
+                            SelectProps={{ multiple: true }}
+                            onChange={(event) => changeInspectionOption(optionIndex, {
+                              calculation: { ...option.calculation, sourceLabels: event.target.value }
+                            })}
+                          >
+                            {getNumericSourceOptions(form.inspectionEntryOptions, optionIndex).map((label) => (
+                              <MenuItem value={label} key={label}>{label}</MenuItem>
+                            ))}
+                          </TextField>
+                          <TextField
+                            size="small"
+                            type="number"
+                            label="Decimal places"
+                            value={option.calculation.decimalPlaces}
+                            inputProps={{ min: 0, max: MAX_CALCULATION_DECIMAL_PLACES, step: 1 }}
+                            sx={{ minWidth: 125 }}
+                            onChange={(event) => changeInspectionOption(optionIndex, {
+                              calculation: {
+                                ...option.calculation,
+                                decimalPlaces: event.target.value === "" ? "" : Number(event.target.value)
+                              }
+                            })}
+                          />
+                        </Stack>
+                      )}
                     </Stack>
                   ))}
                 </Stack>
+                {inspectionOptionsError && <Alert severity="warning">{inspectionOptionsError}</Alert>}
               </Stack>
             </Paper>
           )}
@@ -1377,7 +1441,7 @@ function TemplateEditor({ open = true, mode, templateId, onClose, onSaved, embed
                   </Tooltip>
                   <Tooltip title="Delete selected row">
                     <span>
-                      <IconButton size="small" color="error" disabled={!hasSelectedRow || form.items.length <= 1} onClick={() => deleteItemAt(selectedItemIndex)}>
+                      <IconButton size="small" color="error" disabled={!hasSelectedRow} onClick={() => deleteItemAt(selectedItemIndex)}>
                         <DeleteOutlineIcon fontSize="small" />
                       </IconButton>
                     </span>

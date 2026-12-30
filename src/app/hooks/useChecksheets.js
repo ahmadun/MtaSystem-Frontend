@@ -42,6 +42,7 @@ import {
   createChecksheetSubmission,
   createChecksheetTemplate,
   createInspectionRecord,
+  saveFreeTextInspectionRecords,
   createRepairRecord,
   deleteChecksheetTemplate,
   deleteInspectionRecord,
@@ -507,6 +508,9 @@ export const useDeleteChecksheetSubmission = () =>
 
 export const useCreateInspectionRecord = (submissionId) =>
   useSnackbarMutation((data) => createInspectionRecord(submissionId, data), [CHECKSHEET_KEYS.submissionBase(submissionId), ["checksheets", "submission", submissionId, "monthly-view"]], "Inspection record created successfully");
+
+export const useSaveFreeTextInspectionRecords = (submissionId) =>
+  useSnackbarMutation((data) => saveFreeTextInspectionRecords(submissionId, data), [CHECKSHEET_KEYS.submissionBase(submissionId), ["checksheets", "submission", submissionId, "monthly-view"]], "Inspection options saved successfully");
 
 export const useUpdateInspectionRecord = (submissionId, recordId) =>
   useSnackbarMutation((data) => updateInspectionRecord(submissionId, recordId, data), [CHECKSHEET_KEYS.submissionBase(submissionId), ["checksheets", "submission", submissionId, "monthly-view"]], "Inspection record updated successfully");
